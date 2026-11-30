@@ -52,6 +52,11 @@ def test_calendar():
         return 1
     if not os.path.isfile(credentials_file):
         print(f"[CALENDAR TEST] Key file not found at {credentials_file}")
+        for d in (os.path.dirname(credentials_file), "/share"):
+            try:
+                print(f"[CALENDAR TEST] {d} contains: {sorted(os.listdir(d))}")
+            except OSError as e:
+                print(f"[CALENDAR TEST] {d}: {e.strerror}")
         return 1
     from google.oauth2.service_account import Credentials
     from google.auth.transport.requests import AuthorizedSession
