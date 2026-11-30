@@ -43,7 +43,45 @@ def sync_booking(booking_id, day, time_label, reference):
     print("[CALENDAR] Event present")
 
 
+def test_calendar():
+    """Create a clearly labelled test event, confirm it, then delete it."""
+    calendar_id = os.environ.get("GOOGLE_CALENDAR_ID")
+    credentials_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
+    if not calendar_id or not credentials_file:
+        print("[CALENDAR TEST] Not configured: set google_calendar_id and google_credentials_file")
+        return 1
+    if not os.path.isfile(credentials_file):
+        print(f"[CALENDAR TEST] Key file not found at {credentials_file}")
+        return 1
+    from google.oauth2.service_account import Credentials
+    from google.auth.transport.requests import AuthorizedSession
+    creds = Credentials.from_service_account_file(
+        credentials_file, scopes=["https://www.googleapis.com/auth/calendar.events"]
+    )
+    print(f"[CALENDAR TEST] Service account: {creds.service_account_email}")
+    events = f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar_id, safe='')}/events"
+    start = datetime.now(timezone(timedelta(hours=-7))).replace(microsecond=0) + timedelta(days=1)
+    body = {
+        "summary": "Meadow Gardens calendar test (safe to delete)",
+        "start": {"dateTime": start.isoformat()},
+        "end": {"dateTime": (start + timedelta(minutes=15)).isoformat()},
+    }
+    with AuthorizedSession(creds) as client:
+        r = client.post(events, json=body, timeout=20)
+        if r.status_code >= 400:
+            print(f"[CALENDAR TEST] Create failed: HTTP {r.status_code} {r.text[:300]}")
+            return 1
+        event_id = r.json()["id"]
+        print("[CALENDAR TEST] Test event created")
+        d = client.delete(f"{events}/{event_id}", timeout=20)
+        print(f"[CALENDAR TEST] Test event deleted (HTTP {d.status_code})")
+    print("[CALENDAR TEST] OK: bookings will be added to this calendar")
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--test"]:
+        sys.exit(test_calendar())
     if len(sys.argv) != 2:
         sys.exit("Usage: calendar_sync.py BOOKED_QUEUE_UUID")
     from uuid import UUID

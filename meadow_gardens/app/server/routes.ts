@@ -128,6 +128,18 @@ export async function registerRoutes(
     return res.status(401).json({ error: "Invalid password" });
   });
 
+  // Calendar connection test: creates and deletes a labelled test event.
+  app.post("/api/calendar/test", authMiddleware, (_req, res) => {
+    import("child_process").then(({ execFile }) => {
+      execFile("python3", ["calendar_sync.py", "--test"], { cwd: "/opt/meadow/worker", timeout: 60000 },
+        (err, stdout, stderr) => {
+          const output = (stdout + stderr).trim();
+          console.log(output);
+          res.status(err ? 500 : 200).json({ ok: !err, output });
+        });
+    });
+  });
+
   app.get("/api/auth/session", (req, res) => {
     res.json({ authenticated: isTrustedIngress(req) });
   });
