@@ -173,6 +173,13 @@ export default function SettingsPage() {
       queryKey: ["/api/session"],
     });
 
+  const { data: status } = useQuery<{ alerts: string | null }>({ queryKey: ["/api/status"] });
+  const testAlert = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/alerts/test"),
+    onSuccess: () => toast({ title: "Test alert sent", description: "It should reach your phone in a few seconds." }),
+    onError: (err: Error) => toast({ title: "Alert not sent", description: err.message, variant: "destructive" }),
+  });
+
   const checkMutation = useMutation({
     mutationFn: async () => (await apiRequest("POST", "/api/session/check")).json() as Promise<{ ok: boolean; output: string }>,
     onSuccess: ({ ok, output }) => {
@@ -235,7 +242,7 @@ export default function SettingsPage() {
             </div>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid sm:grid-cols-2 gap-3">
                 <SettingInput
                   label="Default Start Time"
                   settingKey="default_time_start"
@@ -264,24 +271,17 @@ export default function SettingsPage() {
       <Card>
         <CardContent className="p-5 space-y-4">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
-            Notifications
+            Phone Alerts
           </h2>
-          {settingsLoading ? (
-            <Skeleton className="h-10 w-full" />
-          ) : (
-            <>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-                  ntfy Topic
-                </label>
-                <div className="text-sm text-foreground bg-muted/50 rounded-md px-3 py-2">
-                  {settings?.find((s) => s.key === "ntfy_topic")?.value || (
-                    <span className="text-muted-foreground">Not configured</span>
-                  )}
-                </div>
-              </div>
-            </>
-          )}
+          <div className="flex items-center justify-between gap-3">
+            <div className="text-sm min-w-0 break-words" data-testid="text-alerts">
+              {status ? status.alerts ?? "Not set up. Fill in notify_service on the add-on's Configuration tab." : ""}
+            </div>
+            <Button size="sm" variant="outline" onClick={() => testAlert.mutate()} disabled={!status?.alerts || testAlert.isPending}
+              data-testid="button-test-alert">
+              {testAlert.isPending ? "Sending..." : "Send test"}
+            </Button>
+          </div>
         </CardContent>
       </Card>
 

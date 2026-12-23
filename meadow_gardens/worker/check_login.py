@@ -13,8 +13,8 @@ import sys
 from datetime import timedelta
 
 import db
-from book_api import (RELEASE_TIME, list_teetimes, now_bc, open_slots, pause_for_session,
-                      save_health, send_ntfy)
+from book_api import RELEASE_TIME, list_teetimes, now_bc, open_slots, pause_for_session, save_health
+from notify import send_alert
 from session import SessionRequired, open_dashboard
 
 
@@ -60,33 +60,44 @@ def warn_if_paused():
         today = now_bc()
         soon = db.pending_between(f"{today + timedelta(days=10):%Y-%m-%d}", f"{today + timedelta(days=12):%Y-%m-%d}")
         if soon:
-            send_ntfy(f"The Chronogolf session works, but booking is still paused and {soon[0]['play_date']} is coming "
+            send_alert(f"The Chronogolf session works, but booking is still paused and {soon[0]['play_date']} is coming "
                       "up. Open Tee Times and press Resume.", title="Booking is still paused",
                       priority="urgent", tags="warning")
     except Exception as exc:
         print(f"[WARN] Could not check for a pause: {type(exc).__name__}")
 
 
+async def check_twice():
+    """One bad answer can be a blip, and a pause needs Cameron to undo it."""
+    try:
+        return await check()
+    except SessionRequired as exc:
+        print(f"[CHECK] {exc}; trying once more in a minute")
+        await asyncio.sleep(60)
+        return await check()
+
+
 async def main(notify):
     try:
-        opens = await check()
+        opens = await (check_twice() if notify else check())
     except SessionRequired as exc:
         print(f"[CHECK] {exc}")
         if notify:
             pause_for_session(str(exc))
-            send_ntfy(str(exc), title="Booking paused: manual sign-in required", priority="urgent", tags="warning,key")
+            send_alert(str(exc), title="Booking paused: manual sign-in required", priority="urgent", tags="warning,key")
         return 1
     except Exception as exc:
         print(f"[CHECK] Browser or network error: {type(exc).__name__}: {exc}")
         if notify:
-            send_ntfy("The session check could not finish. The add-on log has the details.",
+            send_alert("The session check could not finish. The add-on log has the details.",
                       title="Session check failed", tags="warning")
         return 1
     if notify:
         save_health(is_healthy=True, last_login=db.now_iso())
+        db.set_meta("watch_hold", None)
         warn_if_paused()
         if opens and opens != RELEASE_TIME:
-            send_ntfy(f"Chronogolf says tonight's date opens at {opens}, not 7 PM. The booking worker looks from "
+            send_alert(f"Chronogolf says tonight's date opens at {opens}, not 7 PM. The booking worker looks from "
                       "7:00 to 7:08 PM.", title="Release time changed", tags="warning")
     return 0
 

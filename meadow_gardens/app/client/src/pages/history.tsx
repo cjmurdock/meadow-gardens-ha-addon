@@ -2,7 +2,7 @@ import { useMutation, useQuery } from "@tanstack/react-query";
 import { apiRequest, queryClient } from "@/lib/queryClient";
 import { Button } from "@/components/ui/button";
 import { useToast } from "@/hooks/use-toast";
-import { bcToday, missedRelease } from "@shared/schedule";
+import { bcToday, missedRelease, watchUntil } from "@shared/schedule";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Clock } from "lucide-react";
@@ -26,6 +26,7 @@ function StatusBadge({ status }: { status: BookingQueue["status"] }) {
 
 function HistoryActions({ item }: { item: BookingQueue }) {
   const { toast } = useToast();
+  const released = missedRelease(item.play_date);
   const done = (title: string) => () => {
     queryClient.invalidateQueries({ queryKey: ["/api/queue"] });
     queryClient.invalidateQueries({ queryKey: ["/api/history"] });
@@ -43,9 +44,11 @@ function HistoryActions({ item }: { item: BookingQueue }) {
       time_window_start: item.time_window_start,
       time_window_end: item.time_window_end,
       player_count: item.player_count,
+      window_only: item.window_only,
+      watch: item.watch,
       notes: item.notes,
     }),
-    onSuccess: done("Date queued again"),
+    onSuccess: done(released ? "Watching for openings" : "Date queued again"),
     onError: failed,
   });
 
@@ -59,11 +62,11 @@ function HistoryActions({ item }: { item: BookingQueue }) {
       </Button>
     );
   }
-  if (item.status !== "booked" && !missedRelease(item.play_date)) {
+  if (item.status !== "booked" && new Date() < watchUntil(item.play_date)) {
     return (
       <Button size="sm" variant="outline" disabled={requeue.isPending} onClick={() => requeue.mutate()}
         data-testid={`button-requeue-${item.id}`}>
-        Queue again
+        {released ? "Watch for openings" : "Queue again"}
       </Button>
     );
   }

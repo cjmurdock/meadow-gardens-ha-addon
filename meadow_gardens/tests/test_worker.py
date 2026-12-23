@@ -4,21 +4,27 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "worker"))
+os.environ["WORKER_DIR"] = str(ROOT / "worker")
+sys.path[:0] = [str(ROOT / "worker"), str(ROOT)]
 import book_api as b
 import calendar_sync
 import check_login
+import db
+import notify
+import scheduler
+import watch
 from calendar_sync import event_body
 from session import SessionRequired, normalize_cookies
 
 ENV = {"BOOKING_LIVE_ENABLED": "1", "CHRONOGOLF_COOKIES_FILE": "/unused"}
-ROW = {"id": "fake-id", "time_window_start": "12:00", "time_window_end": "14:00", "player_count": 2}
+ROW = {"id": "fake-id", "play_date": "2027-01-01", "watch": 1, "window_only": 0, "time_window_start": "12:00", "time_window_end": "14:00", "player_count": 2}
 
 
 class Clock:
@@ -67,11 +73,11 @@ HOLD_TIMEOUT = {"ok": False, "step": "freeze", "status": 0, "error": "TimeoutErr
 
 
 class FindAndBook(unittest.TestCase):
-    def go(self, lists, slots=None, start="12:00", end="14:00", players=2):
+    def go(self, lists, slots=None, start="12:00", end="14:00", players=2, only=False):
         self.clock = Clock()
         self.page = Page(self.clock, lists, slots)
         with patch.object(b, "now_bc", self.clock):
-            return asyncio.run(b.find_and_book(self.page, "2027-01-01", start, end, players))
+            return asyncio.run(b.find_and_book(self.page, "2027-01-01", start, end, players, only))
 
     def test_books_earliest_time_in_window(self):
         r = self.go([times("07:12", "12:08", "12:00", "13:00")])
@@ -81,6 +87,11 @@ class FindAndBook(unittest.TestCase):
     def test_outside_window_takes_nearest_not_earliest(self):
         r = self.go([times("07:12", "14:52", "17:40")], start="15:00", end="17:00")
         self.assertEqual(r["time"], "2:52 PM")
+
+    def test_window_only_never_books_outside(self):
+        r = self.go([times("07:12", "14:52")], start="15:00", end="17:00", only=True)
+        self.assertEqual((r["success"], self.page.tried), (False, []))
+        self.assertIn("No open tee times between 15:00 and 17:00", r["error"])
 
     def test_slot_timeout_moves_on_to_next_slot(self):
         r = self.go([times("12:00", "12:08")], {"12:00": HOLD_TIMEOUT})
@@ -142,7 +153,6 @@ class Main(unittest.TestCase):
     def go(self, row=ROW, sessions=({"is_paused": False},), result=None, clock="18:50:00", update=None, claim=True):
         self.clock = Clock(clock)
         self.db = Mock(wraps=None)
-        self.db.configured.return_value = True
         self.db.retry.side_effect = lambda fn: fn()
         self.db.get_setting.return_value = "10"
         self.db.pending_for.return_value = row
@@ -152,7 +162,7 @@ class Main(unittest.TestCase):
         self.db.update_booking.side_effect = update
         self.run_ = AsyncMock(return_value=result or b.outcome(True, time="12:00 PM", ref="TEST"))
         with patch.object(b, "db", self.db), patch.object(b, "now_bc", self.clock), \
-                patch.object(b.asyncio, "sleep", self.clock.sleep), patch.object(b, "send_ntfy") as self.alert, \
+                patch.object(b.asyncio, "sleep", self.clock.sleep), patch.object(b, "send_alert") as self.alert, \
                 patch.object(b, "sync_booking") as self.calendar, patch.object(b, "book_tee_time_api", self.run_):
             asyncio.run(b.main())
 
@@ -172,7 +182,7 @@ class Main(unittest.TestCase):
 
     def test_books_and_records(self):
         self.go()
-        self.run_.assert_awaited_once_with("2027-01-01", "12:00", "14:00", 2)
+        self.run_.assert_awaited_once_with("2027-01-01", "12:00", "14:00", 2, False)
         self.assertEqual((self.saved()["status"], self.saved()["booked_time"]), ("booked", "12:00 PM"))
         self.alert.assert_called_once()
         self.calendar.assert_called_once_with("fake-id", "2027-01-01", "12:00 PM", "TEST")
@@ -194,14 +204,21 @@ class Main(unittest.TestCase):
     def test_paused_until_the_end_says_so(self):
         self.go(sessions=({"is_paused": True},))
         self.run_.assert_not_called()
-        self.assertEqual(self.saved()["status"], "failed")
+        self.assertEqual(self.saved()["status"], "watching")
         self.assertEqual(self.alert.call_count, 2)
         self.assertEqual(self.clock.now.strftime("%H:%M"), "18:58")
 
     def test_uncertain_result_is_urgent(self):
         self.go(result=b.outcome(uncertain=True, error="may be booked"))
         self.assertEqual(self.alert.call_args.kwargs["priority"], "urgent")
+        self.assertEqual(self.saved()["status"], "failed")  # never watched: it could book twice
         self.calendar.assert_not_called()
+
+    def test_miss_is_watched_unless_turned_off(self):
+        for flag, status in ((1, "watching"), (0, "failed")):
+            self.go(row={**ROW, "watch": flag}, result=b.outcome(error="full"))
+            self.assertEqual(self.saved()["status"], status)
+            self.alert.assert_called_once()
 
 
 class SessionCheck(unittest.TestCase):
@@ -209,15 +226,22 @@ class SessionCheck(unittest.TestCase):
         db = Mock()
         db.get_session.return_value = session or {}
         db.pending_between.return_value = list(pending)
+        self.db = db
         side = {"side_effect": result} if isinstance(result, Exception) else {"return_value": result}
         with patch.object(check_login, "check", AsyncMock(**side)), patch.object(check_login, "db", db), \
                 patch.object(check_login, "save_health"), patch.object(check_login, "pause_for_session") as self.pause, \
-                patch.object(check_login, "send_ntfy") as self.alert:
+                patch.object(check_login, "send_alert") as self.alert, \
+                patch.object(check_login.asyncio, "sleep", AsyncMock()):
             return asyncio.run(check_login.main(True))
 
     def test_healthy_is_quiet(self):
         self.assertEqual(self.go("19:00"), 0)
         self.alert.assert_not_called()
+
+    def test_a_blip_does_not_pause(self):
+        with patch.object(check_login, "check", AsyncMock(side_effect=[SessionRequired("blip"), "19:00"])), \
+                patch.object(check_login.asyncio, "sleep", AsyncMock()):
+            self.assertEqual(asyncio.run(check_login.check_twice()), "19:00")
 
     def test_changed_release_time_alerts(self):
         self.go("20:00")
@@ -233,6 +257,248 @@ class SessionCheck(unittest.TestCase):
         self.assertEqual(self.go(SessionRequired("sign in")), 1)
         self.pause.assert_called_once()
         self.alert.assert_called_once()
+
+
+class TempDb(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        env = patch.dict(os.environ, {"MEADOW_DB": f"{self.dir.name}/m.db", "BOOKING_LIVE_ENABLED": "1",
+                                      "SUPABASE_URL": "", "SUPABASE_KEY": ""})
+        env.start()
+        self.addCleanup(env.stop)
+
+    def add(self, day, status="pending", **fields):
+        row = {"id": day, "play_date": day, "status": status, "created_at": "x", **fields}
+        db.write(f"INSERT INTO booking_queue ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
+        return db.get_booking(day)
+
+    def status(self, day):
+        return db.get_booking(day)["status"]
+
+
+class Database(TempDb):
+    OLD = {
+        "booking_queue": [
+            {"id": "a", "play_date": "2026-12-06", "status": "booked", "time_window_start": "12:00",
+             "time_window_end": "14:00", "player_count": 2, "notes": None, "created_at": "c", "processed_at": "p",
+             "booked_time": "12:00 PM", "booked_ref": "R", "failure_reason": None},
+            {"id": "b", "play_date": "2027-01-09", "status": "pending", "time_window_start": "10:00",
+             "time_window_end": "14:00", "player_count": 4, "notes": "n", "created_at": "c"}],
+        "app_settings": [{"key": "default_time_start", "value": "10:00"}, {"key": "ntfy_topic", "value": "old"}],
+        "session_state": [{"id": 1, "is_healthy": True, "is_paused": False, "last_login": "l"}],
+    }
+
+    def fake_supabase(self, url, **_):
+        return Mock(json=lambda: self.OLD[url.rsplit("/", 1)[1]])
+
+    def test_first_start_copies_supabase_once(self):
+        with patch.dict(os.environ, {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "sb_publishable_x"}), \
+                patch("requests.get", side_effect=self.fake_supabase) as get:
+            db.init()
+            db.init()
+        self.assertEqual(get.call_count, 3)
+        self.assertNotIn("Authorization", get.call_args.kwargs["headers"])
+        self.assertEqual(db.get_booking("a")["booked_time"], "12:00 PM")
+        self.assertEqual((db.pending_for("2027-01-09")["player_count"], db.pending_for("2027-01-09")["watch"]), (4, 1))
+        self.assertEqual((db.get_setting("default_time_start"), db.get_setting("ntfy_topic")), ("10:00", None))
+        self.assertEqual(db.get_session()["is_healthy"], 1)
+        self.assertEqual(os.stat(db.path()).st_mode & 0o777, 0o600)
+
+    def test_failed_copy_is_not_treated_as_empty(self):
+        with patch.dict(os.environ, {"SUPABASE_URL": "https://x.supabase.co", "SUPABASE_KEY": "k"}):
+            with patch("requests.get", side_effect=ConnectionError("down")), self.assertRaises(ConnectionError):
+                db.init()
+            self.assertIsNone(db.get_meta("ready"))
+            with patch("requests.get", side_effect=self.fake_supabase):
+                db.init()
+        self.assertEqual(len(db.query("SELECT * FROM booking_queue")), 2)
+
+    def test_claim_happens_once(self):
+        db.init()
+        self.add("2027-01-09")
+        self.assertTrue(db.claim("2027-01-09"))
+        self.assertFalse(db.claim("2027-01-09"))
+
+    def rule(self, weekday):
+        db.write("INSERT INTO repeat_rules VALUES (?, ?, '12:00', '14:00', 2, 0, 1, 'x')", (f"r{weekday}", weekday))
+
+    def test_weekly_repeats(self):
+        db.init()
+        self.rule(6)
+        self.rule(0)
+        self.add("2027-01-09", "cancelled")
+        now = datetime(2026, 12, 22, 12, 0, tzinfo=db.BC)
+        self.assertEqual(db.apply_rules(now), 7)
+        self.assertEqual(db.apply_rules(now), 0)
+        rows = db.query("SELECT * FROM booking_queue ORDER BY play_date")
+        self.assertEqual([r["play_date"] for r in rows], ["2027-01-02", "2027-01-03", "2027-01-09", "2027-01-10",
+                                                          "2027-01-16", "2027-01-17", "2027-01-23", "2027-01-24"])
+        self.assertEqual({date.fromisoformat(r["play_date"]).strftime("%a") for r in rows}, {"Sat", "Sun"})
+        self.assertEqual(self.status("2027-01-09"), "cancelled")
+
+    def test_weekly_repeats_skip_tonight_once_the_run_has_started(self):
+        db.init()
+        self.rule(5)  # 2027-01-01, released tonight, is a Friday
+        db.apply_rules(datetime(2026, 12, 22, 18, 50, tzinfo=db.BC))
+        self.assertIsNone(db.pending_for("2027-01-01"))
+        self.assertIsNotNone(db.pending_for("2027-01-08"))
+
+
+class Watching(TempDb):
+    DAY = "2026-12-30"
+
+    def setUp(self):
+        super().setUp()
+        db.init()
+
+    def go(self, lists, slots=None, clock="10:00:00", dashboard=None):
+        self.clock = Clock(clock)
+        self.page = Page(self.clock, lists, slots)
+        playwright = Mock()
+        playwright.return_value.__aenter__ = AsyncMock(return_value=Mock(chromium=Mock(launch=AsyncMock(
+            return_value=Mock(new_context=AsyncMock(), close=AsyncMock())))))
+        playwright.return_value.__aexit__ = AsyncMock(return_value=False)
+        self.launched = playwright
+        with patch.object(b, "now_bc", self.clock), patch.object(watch, "now_bc", self.clock), \
+                patch.object(b, "send_alert") as self.alert, patch.object(watch, "send_alert", self.alert), \
+                patch.object(b, "sync_booking") as self.calendar, \
+                patch.object(watch, "open_dashboard", AsyncMock(return_value=self.page, side_effect=dashboard)), \
+                patch("playwright.async_api.async_playwright", playwright):
+            asyncio.run(watch.main())
+
+    def test_nothing_to_watch_opens_no_browser(self):
+        self.add(self.DAY)
+        self.add("2026-12-31", "booked", booked_time="12:30 PM")
+        self.add("2026-12-29", "booked", booked_time="manual")
+        self.go([times("12:00")])
+        self.launched.assert_not_called()
+
+    def test_books_an_opening_inside_the_window(self):
+        self.add(self.DAY, "watching")
+        self.go([times("07:12", "12:08")])
+        self.assertEqual((self.status(self.DAY), self.page.tried), ("booked", ["12:08"]))
+        self.calendar.assert_called_once()
+
+    def test_ignores_openings_outside_the_window(self):
+        self.add(self.DAY, "watching")
+        self.go([times("07:12", "15:00")])
+        self.assertEqual((self.status(self.DAY), self.page.tried), ("watching", []))
+        self.alert.assert_not_called()
+
+    def test_lost_slot_keeps_watching_quietly(self):
+        self.add(self.DAY, "watching")
+        self.go([times("12:08")], {"12:08": HOLD_TIMEOUT})
+        self.assertEqual(self.status(self.DAY), "watching")
+        self.alert.assert_not_called()
+
+    def test_refused_or_unclear_reservation_stops_watching(self):
+        for answer in ({"ok": False, "step": "reservation", "status": 422, "error": "HTTP 422"},
+                       {"ok": False, "step": "reservation", "uncertain": True}):
+            db.write("DELETE FROM booking_queue")
+            self.add(self.DAY, "watching")
+            self.go([times("12:08")], {"12:08": answer})
+            self.assertEqual(self.status(self.DAY), "failed")
+            self.alert.assert_called_once()
+
+    def test_stops_the_evening_before(self):
+        self.add("2026-12-23", "watching")
+        self.go([times("12:00")], clock="17:59:00")
+        self.assertEqual(self.status("2026-12-23"), "booked")
+        db.write("UPDATE booking_queue SET status = 'watching'")
+        self.go([times("12:00")], clock="18:00:00")
+        self.assertEqual(self.status("2026-12-23"), "failed")
+        self.launched.assert_not_called()
+
+    def test_better_time_alerts_once_and_never_rebooks(self):
+        self.add(self.DAY, "booked", booked_time="7:12 AM")
+        self.go([times("12:08")])
+        self.assertIn("You hold 7:12 AM", self.alert.call_args.args[0])
+        self.go([times("12:08")])
+        self.alert.assert_not_called()
+        self.go([times("12:08", "12:16")])
+        self.assertIn("12:16 PM just opened", self.alert.call_args.args[0])
+        self.assertEqual((self.page.tried, self.status(self.DAY)), ([], "booked"))
+
+    def test_block_holds_watching_without_pausing_booking(self):
+        self.add(self.DAY, "watching")
+        self.go([{"accessBlocked": True, "where": "listing", "status": 429}])
+        self.assertFalse(db.get_session()["is_paused"])
+        self.alert.assert_called_once()
+        self.go([times("12:08")])
+        self.launched.assert_not_called()
+        db.set_meta("watch_hold", None)
+        self.go([times("12:08")])
+        self.assertEqual(self.status(self.DAY), "booked")
+
+    def test_block_while_booking_leaves_the_date_watching(self):
+        self.add(self.DAY, "watching")
+        self.go([times("12:08")], {"12:08": {"accessBlocked": True, "where": "freeze", "status": 403}})
+        self.assertEqual(self.status(self.DAY), "watching")
+
+
+class Scheduling(TempDb):
+    def at(self, hour, minute=0):
+        return datetime(2026, 12, 22, hour, minute, tzinfo=scheduler.BC).astimezone(timezone.utc)
+
+    def test_watching_keeps_clear_of_the_nightly_run(self):
+        old = self.at(0)
+        for hm, due in (((18, 24), True), ((18, 25), False), ((19, 0), False), ((19, 15), False), ((19, 16), True)):
+            self.assertEqual(scheduler.watch_due(self.at(*hm), old, True), due, hm)
+
+    def test_watching_hours(self):
+        for hm, asked, due in (((6, 59), False, False), ((7, 0), False, True), ((21, 59), False, True),
+                               ((22, 0), False, False), ((23, 0), True, True)):
+            self.assertEqual(scheduler.watch_due(self.at(*hm), self.at(0), asked), due, hm)
+        self.assertFalse(scheduler.watch_due(self.at(12, 10), self.at(12, 0), False))
+
+    def test_unfinished_date_is_closed_with_an_alert(self):
+        db.init()
+        self.add("2027-01-01", "processing")
+        with patch.object(scheduler, "send_alert") as alert, patch.object(scheduler, "write"):
+            scheduler.recover()
+        self.assertEqual(self.status("2027-01-01"), "failed")
+        self.assertEqual(alert.call_args.kwargs["priority"], "urgent")
+
+    def test_missed_run_moves_to_watching(self):
+        db.init()
+        for day in ("2026-12-31", "2027-01-01", "2027-01-02"):
+            self.add(day)
+        with patch.object(b, "send_alert"), patch.object(scheduler, "write"), \
+                patch.object(b, "now_bc", Clock("12:00:00")):
+            scheduler.catch_missed(self.at(12))
+            self.assertEqual([self.status(d) for d in ("2026-12-31", "2027-01-01")], ["watching", "pending"])
+            scheduler.catch_missed(self.at(19, 5))
+            self.assertEqual(self.status("2027-01-01"), "pending")
+            scheduler.catch_missed(self.at(19, 20))
+            self.assertEqual([self.status(d) for d in ("2027-01-01", "2027-01-02")], ["watching", "pending"])
+
+
+class Alerts(unittest.TestCase):
+    HA = {"NOTIFY_SERVICE": "notify.phone", "SUPERVISOR_TOKEN": "t", "HOSTNAME": "abc-meadow-gardens", "NTFY_TOPIC": "topic"}
+
+    def go(self, env, *answers):
+        with patch.dict(os.environ, env), patch.object(notify.time, "sleep"), \
+                patch.object(notify.requests, "post", side_effect=[Mock(ok=a < 300, status_code=a, text="") for a in answers]) as post:
+            sent = notify.send_alert("Booked at noon (Ref: X)", title="Booked", priority="urgent")
+        return sent, post.call_args_list
+
+    def test_home_assistant_first(self):
+        sent, calls = self.go(self.HA, 200)
+        self.assertTrue(sent)
+        self.assertEqual(calls[0].args[0], "http://supervisor/core/api/services/notify/phone")
+        data = calls[0].kwargs["json"]["data"]
+        self.assertEqual((data["url"], data["push"]["interruption-level"]), ("/abc_meadow_gardens", "time-sensitive"))
+
+    def test_backup_alert_has_no_details(self):
+        sent, calls = self.go(self.HA, 500, 500, 500, 200)
+        self.assertTrue(sent)
+        self.assertNotIn(b"noon", calls[-1].kwargs["data"])
+
+    def test_ntfy_alone_and_nothing_at_all(self):
+        bare = {"NOTIFY_SERVICE": "", "NTFY_TOPIC": "topic"}
+        self.assertIn(b"noon", self.go(bare, 200)[1][0].kwargs["data"])
+        self.assertFalse(self.go({"NOTIFY_SERVICE": "", "NTFY_TOPIC": ""})[0])
 
 
 class Misc(unittest.TestCase):

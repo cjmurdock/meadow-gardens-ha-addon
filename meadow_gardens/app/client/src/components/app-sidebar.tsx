@@ -1,4 +1,4 @@
-import { LayoutDashboard, PlusCircle, Clock, Settings, LogOut } from "lucide-react";
+import { LayoutDashboard, PlusCircle, Repeat, Clock, Settings, LogOut } from "lucide-react";
 import { Link, useLocation } from "wouter";
 import { useAuth } from "@/lib/auth";
 import { GolfFlagIcon } from "./golf-flag-icon";
@@ -18,6 +18,7 @@ import { Button } from "@/components/ui/button";
 const navItems = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
   { title: "Add Date", url: "/add", icon: PlusCircle },
+  { title: "Weekly", url: "/weekly", icon: Repeat },
   { title: "History", url: "/history", icon: Clock },
   { title: "Settings", url: "/settings", icon: Settings },
 ];

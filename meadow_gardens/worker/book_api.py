@@ -10,7 +10,8 @@ The requests run inside a signed-in browser page (see session.py).
    list is empty, or every time is full (other golfers' holds expire).
 5. Try open times: inside the window first, then the nearest to it. Each one is
    freeze, options, reservation (201 = booked).
-6. Send the alert, update the queue, add the calendar event.
+6. Send the alert, update the queue, add the calendar event. If nothing was booked,
+   watch.py keeps looking for openings inside the window until the evening before.
 """
 
 import asyncio
@@ -18,8 +19,8 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 
-import requests as http_requests
 import db
+from notify import send_alert
 from session import open_dashboard, SessionRequired
 from calendar_sync import sync_booking
 
@@ -31,9 +32,6 @@ BC_TIMEZONE = timezone(timedelta(hours=-7), name="Pacific time")
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
-NTFY_TOPIC          = os.environ.get("NTFY_TOPIC", "")
-NTFY_SERVER         = os.environ.get("NTFY_SERVER", "https://ntfy.sh").rstrip("/")
-
 # Meadow Gardens club / course constants
 CLUB_ID         = 80
 COURSE_ID       = "91"
@@ -57,36 +55,6 @@ SLOT_RETRY_AFTER   = timedelta(seconds=60)
 
 def now_bc():
     return datetime.now(BC_TIMEZONE)
-
-
-# ---------------------------------------------------------------------------
-# Notifications
-# ---------------------------------------------------------------------------
-
-def send_ntfy(message, title="Meadow Gardens Booking", priority="high", tags=None):
-    """Send push notification via ntfy.sh."""
-    if not NTFY_TOPIC:
-        print("[NTFY] Not configured")
-        return
-    safe_title = title.encode("ascii", errors="replace").decode("ascii")
-    headers = {"Title": safe_title, "Priority": priority}
-    if tags:
-        headers["Tags"] = tags
-    if os.environ.get("NTFY_TOKEN"):
-        headers["Authorization"] = f"Bearer {os.environ['NTFY_TOKEN']}"
-    try:
-        resp = http_requests.post(
-            f"{NTFY_SERVER}/{NTFY_TOPIC}",
-            data=message.encode("utf-8"),
-            headers=headers,
-            timeout=10,
-        )
-        if resp.status_code == 200:
-            print(f"[NTFY] Sent: {message}")
-        else:
-            print(f"[NTFY] Unexpected status {resp.status_code}: {resp.text[:100]}")
-    except Exception as e:
-        print(f"[NTFY] Failed to send: {type(e).__name__}")
 
 
 # ---------------------------------------------------------------------------
@@ -164,8 +132,8 @@ async def list_teetimes(page, date_str, player_count=2):
     return result
 
 
-def open_slots(teetimes, time_start, time_end):
-    """Bookable times: inside the window earliest first, then the nearest to it."""
+def open_slots(teetimes, time_start, time_end, window_only=False):
+    """Bookable times: inside the window earliest first, then (unless window_only) the nearest to it."""
     lo, hi = time_window_minutes(time_start), time_window_minutes(time_end)
     slots = []
     for t in teetimes:
@@ -173,8 +141,10 @@ def open_slots(teetimes, time_start, time_end):
         if t.get("out_of_capacity") or t.get("format") not in ("normal", None):
             continue
         minutes, display = parse_start_time(t["start_time"])
-        slots.append({"id": t["id"], "total_minutes": minutes, "display": display,
-                      "distance": max(lo - minutes, minutes - hi, 0)})
+        distance = max(lo - minutes, minutes - hi, 0)
+        if distance and window_only:
+            continue
+        slots.append({"id": t["id"], "total_minutes": minutes, "display": display, "distance": distance})
     return sorted(slots, key=lambda s: (s["distance"], s["total_minutes"]))
 
 
@@ -498,7 +468,7 @@ async def try_slots(page, slots, player_count, tries, deadline):
     return None
 
 
-async def find_and_book(page, date_str, time_start, time_end, player_count):
+async def find_and_book(page, date_str, time_start, time_end, player_count, window_only=False):
     """Keep listing and trying until booked, or until KEEP_TRYING runs out."""
     started = now_bc()
     deadline = started + KEEP_TRYING
@@ -508,18 +478,20 @@ async def find_and_book(page, date_str, time_start, time_end, player_count):
         listing = await list_teetimes(page, date_str, player_count)
         looks += 1
         if listing.get("ok"):
-            slots = open_slots(listing["teetimes"], time_start, time_end)
+            slots = open_slots(listing["teetimes"], time_start, time_end, window_only)
             fresh = [s for s in slots if s["id"] not in tries["last"]
                      or now_bc() - tries["last"][s["id"]] >= SLOT_RETRY_AFTER]
             inside = sum(s["distance"] == 0 for s in slots)
-            state = f"{len(listing['teetimes'])} listed, {len(slots)} open, {inside} inside {time_start}–{time_end}"
+            state = (f"{len(listing['teetimes'])} listed, {inside} open inside {time_start}–{time_end}"
+                     + ("" if window_only else f", {len(slots) - inside} outside"))
             if fresh:
                 print(f"[LIST] Look {looks}: {state}")
                 done = await try_slots(page, fresh, player_count, tries, deadline)
                 if done:
                     return done
             reason = (f"Tried {len(tries['log'])} tee times without a booking. Last answer: {tries['error']}"
-                      if tries["log"] else f"All {len(listing['teetimes'])} tee times were full")
+                      if tries["log"] else f"No open tee times between {time_start} and {time_end}" if window_only
+                      else f"All {len(listing['teetimes'])} tee times were full")
         elif listing.get("notOpen"):
             state = f"not open yet, Chronogolf says {listing['opens']}"
             reason = f"Chronogolf had not opened the date (it says booking starts at {listing['opens']})"
@@ -537,7 +509,7 @@ async def find_and_book(page, date_str, time_start, time_end, player_count):
         await page.wait_for_timeout(wait_before_next_look((now - started).total_seconds()) * 1000)
 
 
-async def book_tee_time_api(date_str, time_start, time_end, player_count):
+async def book_tee_time_api(date_str, time_start, time_end, player_count, window_only=False):
     """Open the dashboard, hold until 7:00:01 PM, then book."""
     from playwright.async_api import async_playwright
 
@@ -560,7 +532,7 @@ async def book_tee_time_api(date_str, time_start, time_end, player_count):
                 print(f"[HOLD] Waiting {wait:.1f}s until 19:00:01 B.C. time")
                 await page.wait_for_timeout(int(wait * 1000))
             print(f"[STEP 2] Looking for tee times on {date_str}")
-            return await find_and_book(page, date_str, time_start, time_end, player_count)
+            return await find_and_book(page, date_str, time_start, time_end, player_count, window_only)
         except SessionRequired as exc:
             pause_for_session(str(exc))
             return outcome(error=str(exc))
@@ -604,9 +576,9 @@ async def wait_for_resume(target_date):
     """A date is queued but booking is paused: say so, and give Cameron until 6:58 PM."""
     now = now_bc()
     limit = now.replace(hour=RESUME_BY[0], minute=RESUME_BY[1], second=0, microsecond=0)
-    send_ntfy(f"Booking is paused and {target_date} is due at 7 PM. Open Tee Times, renew the session if needed, "
+    send_alert(f"Booking is paused and {target_date} is due at 7 PM. Open Tee Times, renew the session if needed, "
               f"and press Resume before {limit:%-I:%M %p}.",
-              title="Tee time at risk: booking paused", priority="urgent", tags="warning")
+               title="Tee time at risk: booking paused", priority="urgent", tags="warning")
     while now_bc() < limit:
         await asyncio.sleep(10)
         try:
@@ -631,11 +603,46 @@ def record(booking_id, **fields):
         return False
 
 
+def watch_until(play_date):
+    """Openings are watched until 6 PM the evening before."""
+    day = datetime.strptime(play_date, "%Y-%m-%d").replace(tzinfo=BC_TIMEZONE)
+    return day - timedelta(hours=6)
+
+
+def save_booked(booking, result):
+    """Alert first: nothing after a confirmed reservation may keep it from Cameron."""
+    date, ref = booking["play_date"], result.get("ref")
+    message = f"Booked {date} at {result['time']}" + (f" (Ref: {ref})" if ref else "")
+    print(f"[SUCCESS] {message}")
+    send_alert(message, title="Tee time booked", tags="white_check_mark,golf")
+    if not record(booking["id"], status="booked", booked_time=result["time"], booked_ref=ref or "",
+                  failure_reason=None, better_time=None):
+        send_alert(f"{message}, but the queue page could not be updated.", title="Booking saved on Chronogolf only")
+    try:
+        sync_booking(booking["id"], date, result["time"], ref)
+    except Exception as exc:
+        print(f"[CALENDAR] Sync failed ({type(exc).__name__}); booking is still confirmed")
+        send_alert(f"{date} at {result['time']} is booked, but it could not be added to your calendar.",
+                   title="Calendar not updated", priority="default", tags="calendar")
+
+
+def save_missed(booking, error, uncertain=False):
+    date = booking["play_date"]
+    print(f"[FAILED] {error}")
+    if uncertain:
+        record(booking["id"], status="failed", failure_reason=error)
+        send_alert(f"{date}: {error}", title="Check Chronogolf now", priority="urgent", tags="x")
+    elif booking.get("watch") and now_bc() < watch_until(date):
+        record(booking["id"], status="watching", failure_reason=error)
+        send_alert(f"{date}: {error}. Still watching for openings inside your window.",
+                   title="Not booked yet", tags="eyes")
+    else:
+        record(booking["id"], status="failed", failure_reason=error)
+        send_alert(f"{date}: {error}", title="Booking failed", tags="x")
+
+
 async def main():
     print(f"[RUN] Booking worker, {now_bc():%Y-%m-%d %H:%M:%S}")
-    if not db.configured():
-        print("[FATAL] The database is not configured")
-        sys.exit(1)
     if not USER_ID or not os.environ.get("CHRONOGOLF_COOKIES_FILE"):
         print("[FATAL] CHRONOGOLF_USER_ID and CHRONOGOLF_COOKIES_FILE must be set")
         sys.exit(1)
@@ -655,9 +662,7 @@ async def main():
         if session.get("is_paused"):
             print(f"[PAUSED] {session.get('pause_reason') or 'No reason saved'}")
             if not await wait_for_resume(target_date):
-                record(booking["id"], status="failed", failure_reason="Booking was paused at 7 PM")
-                send_ntfy(f"{target_date} was not booked because booking was still paused.",
-                          title="Booking missed", tags="x")
+                save_missed(booking, "Booking was paused at 7 PM")
                 return
             booking = db.retry(lambda: db.pending_for(target_date))
         if not booking or not db.retry(lambda: db.claim(booking["id"])):
@@ -665,7 +670,7 @@ async def main():
             return
     except Exception as exc:
         print(f"[ERROR] Database: {type(exc).__name__}: {exc}")
-        send_ntfy("The booking database could not be reached, so nothing was booked tonight.",
+        send_alert("The booking database could not be reached, so nothing was booked tonight.",
                   title="Booking Error", tags="x")
         return
 
@@ -673,30 +678,11 @@ async def main():
     end = booking.get("time_window_end") or "14:00"
     players = booking.get("player_count") or 2
     print(f"[BOOKING] {target_date} | {start}–{end} | {players} players | id={booking['id']}")
-    result = await book_tee_time_api(target_date, start, end, players)
-
-    if not result["success"]:
-        record(booking["id"], status="failed", failure_reason=result["error"])
-        send_ntfy(f"{target_date}: {result['error']}",
-                  title="Check Chronogolf now" if result["uncertain"] else "Booking Failed",
-                  priority="urgent" if result["uncertain"] else "high", tags="x")
-        print(f"[FAILED] {result['error']}")
-        return
-
-    # Alert first: nothing after a confirmed reservation may keep it from Cameron.
-    ref = result.get("ref")
-    message = f"Booked {target_date} at {result['time']}" + (f" (Ref: {ref})" if ref else "")
-    print(f"[SUCCESS] {message}")
-    send_ntfy(message, tags="white_check_mark,golf")
-    if not record(booking["id"], status="booked", booked_time=result["time"], booked_ref=ref or "",
-                  failure_reason=None):
-        send_ntfy(f"{message}, but the queue page could not be updated.", title="Booking saved on Chronogolf only")
-    try:
-        sync_booking(booking["id"], target_date, result["time"], ref)
-    except Exception as exc:
-        print(f"[CALENDAR] Sync failed ({type(exc).__name__}); booking is still confirmed")
-        send_ntfy(f"{target_date} at {result['time']} is booked, but it could not be added to your calendar.",
-                  title="Calendar not updated", priority="default", tags="calendar")
+    result = await book_tee_time_api(target_date, start, end, players, bool(booking.get("window_only")))
+    if result["success"]:
+        save_booked(booking, result)
+    else:
+        save_missed(booking, result["error"], result["uncertain"])
 
 
 if __name__ == "__main__":

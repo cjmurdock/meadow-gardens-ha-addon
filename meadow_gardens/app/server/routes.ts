@@ -6,97 +6,17 @@ import path from "path";
 import {
   insertBookingSchema,
   updateBookingSchema,
+  insertRulesSchema,
   upsertSettingSchema,
   updateSessionSchema,
 } from "@shared/schema";
-import { bcToday, bcInstant, missedRelease } from "@shared/schedule";
+import { bcToday, bcInstant, missedRelease, watchUntil } from "@shared/schedule";
+import { storage } from "./storage";
 import { ZodError } from "zod";
 
-const SUPABASE_URL = process.env.SUPABASE_URL;
-const SUPABASE_KEY = process.env.SUPABASE_KEY;
 const APP_PASSWORD = process.env.APP_PASSWORD;
-if (!APP_PASSWORD || !SUPABASE_URL || !SUPABASE_KEY || !process.env.CHRONOGOLF_COOKIES_FILE) {
-  throw new Error("Configure APP_PASSWORD, SUPABASE_URL, SUPABASE_KEY and CHRONOGOLF_COOKIES_FILE");
-}
-const supabaseAuth: Record<string, string> = SUPABASE_KEY.startsWith("sb_") ? {} : { Authorization: `Bearer ${SUPABASE_KEY}` };
-
-// --- Supabase REST helpers ---
-
-async function supabaseGet(table: string, params: Record<string, string> = {}) {
-  const url = new URL(`${SUPABASE_URL}/rest/v1/${table}`);
-  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
-  const res = await fetch(url.toString(), {
-    headers: {
-      apikey: SUPABASE_KEY!,
-      ...supabaseAuth,
-    },
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase GET ${table}: ${res.status} ${text}`);
-  }
-  return res.json();
-}
-
-async function supabasePost(table: string, body: Record<string, unknown>) {
-  const url = new URL(`${SUPABASE_URL}/rest/v1/${table}`);
-  const res = await fetch(url.toString(), {
-    method: "POST",
-    headers: {
-      apikey: SUPABASE_KEY!,
-      ...supabaseAuth,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
-    },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase POST ${table}: ${res.status} ${text}`);
-  }
-  return res.json();
-}
-
-async function supabasePatch(
-  table: string,
-  params: Record<string, string>,
-  body: Record<string, unknown>
-) {
-  const url = new URL(`${SUPABASE_URL}/rest/v1/${table}`);
-  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
-  const res = await fetch(url.toString(), {
-    method: "PATCH",
-    headers: {
-      apikey: SUPABASE_KEY!,
-      ...supabaseAuth,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
-    },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase PATCH ${table}: ${res.status} ${text}`);
-  }
-  return res.json();
-}
-
-async function supabaseDelete(table: string, params: Record<string, string>) {
-  const url = new URL(`${SUPABASE_URL}/rest/v1/${table}`);
-  Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
-  const res = await fetch(url.toString(), {
-    method: "DELETE",
-    headers: {
-      apikey: SUPABASE_KEY!,
-      ...supabaseAuth,
-      Prefer: "return=representation",
-    },
-  });
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Supabase DELETE ${table}: ${res.status} ${text}`);
-  }
-  return res.json();
+if (!APP_PASSWORD || !process.env.CHRONOGOLF_COOKIES_FILE) {
+  throw new Error("Configure APP_PASSWORD and CHRONOGOLF_COOKIES_FILE");
 }
 
 // --- Helpers ---
@@ -111,6 +31,11 @@ function runWorker(args: string[], timeout = 60000): Promise<{ ok: boolean; outp
       resolve({ ok: !err, output });
     });
   });
+}
+
+/** Asks the scheduler to look for openings now instead of at the next 20-minute mark. */
+function watchNow() {
+  fs.writeFileSync(path.join(process.env.BOOKING_STATE_DIR || "/data/state", "watch_now"), "");
 }
 
 class Refused extends Error {
@@ -181,43 +106,58 @@ export async function registerRoutes(
     }
     const result = await runWorker(["check_login.py"], 120000);
     if (result.ok) {
-      const at = new Date().toISOString();
-      await supabasePatch("session_state", { id: "eq.1" }, { is_healthy: true, last_login: at, updated_at: at })
-        .catch((err) => console.error(err.message));
+      storage.saveSession({ is_healthy: true, last_login: new Date().toISOString() });
+      storage.clearWatchHold();
     }
     res.json(result);
   });
 
-  // --- Queue ---
-  app.get("/api/queue", async (_req, res) => {
-    try {
-      const data = await supabaseGet("booking_queue", {
-        "status": "in.(pending,processing)",
-        order: "play_date.asc",
-      });
-      res.json(data);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
+  app.post("/api/alerts/test", async (_req, res) => {
+    const result = await runWorker(["notify.py", "--test"]);
+    res.status(result.ok ? 200 : 502).json(result.ok ? result : { error: "The alert was not accepted. Check notify_service on the Configuration tab.", ...result });
   });
 
-  app.post("/api/queue", async (req, res) => {
+  app.get("/api/status", (_req, res) => {
+    res.json({
+      alerts: process.env.NOTIFY_SERVICE ? `Home Assistant: ${process.env.NOTIFY_SERVICE}`
+        : process.env.NTFY_TOPIC ? `ntfy: ${process.env.NTFY_TOPIC}` : null,
+      watch_hold: storage.watchHold(),
+    });
+  });
+
+  // --- Queue ---
+  const QUEUED = ["pending", "watching"];
+
+  app.get("/api/queue", (_req, res) => res.json(storage.queue()));
+
+  app.post("/api/queue", (req, res) => {
     try {
-      const { notes, ...booking } = insertBookingSchema.parse(req.body);
-      if (missedRelease(booking.play_date)) {
-        throw new Refused("Chronogolf has already opened this date, so the 7 PM run won't try it. Book it on Chronogolf.");
+      const booking = insertBookingSchema.parse(req.body);
+      const open = missedRelease(booking.play_date);
+      if (open && new Date() >= watchUntil(booking.play_date)) {
+        throw new Refused("It's too late to queue this date. Book it on Chronogolf.");
       }
-      const fields = { ...booking, notes: notes || null, status: "pending" };
+      const fields = {
+        ...booking,
+        notes: booking.notes || null,
+        // Already released: there is no 7 PM run to wait for, so watch for a time in the window right away.
+        status: open ? "watching" as const : "pending" as const,
+        watch: open || booking.watch,
+      };
       // One row per date: queueing a cancelled or failed date again reuses its row.
-      const [existing] = await supabaseGet("booking_queue", { play_date: `eq.${booking.play_date}` });
-      if (!existing) return res.json(await supabasePost("booking_queue", fields));
-      if (!["cancelled", "failed"].includes(existing.status)) {
+      const existing = storage.bookingOn(booking.play_date);
+      if (existing && !["cancelled", "failed"].includes(existing.status)) {
         throw new Refused(existing.status === "booked"
           ? `Already booked at ${existing.booked_time}. If you cancelled it on Chronogolf, mark it cancelled in History first.`
           : "This date is already in the queue.", 409);
       }
-      res.json(await supabasePatch("booking_queue", { id: `eq.${existing.id}`, status: `eq.${existing.status}` },
-        { ...fields, processed_at: null, booked_time: null, booked_ref: null, failure_reason: null }));
+      if (existing) {
+        storage.updateBooking(existing.id, existing.status,
+          { ...fields, rule_id: null, processed_at: null, booked_time: null, booked_ref: null, failure_reason: null });
+      }
+      const saved = existing ? storage.booking(existing.id) : storage.addBooking(fields);
+      if (open) watchNow();
+      res.json(saved);
     } catch (err: any) {
       sendError(res, err);
     }
@@ -225,108 +165,69 @@ export async function registerRoutes(
 
   app.patch("/api/queue/:id", async (req, res) => {
     try {
-      const parsed = updateBookingSchema.parse(req.body);
-      const [booking] = await supabaseGet("booking_queue", { id: `eq.${req.params.id}` });
+      const fields = updateBookingSchema.parse(req.body);
+      const booking = storage.booking(req.params.id);
       if (!booking) throw new Refused("Booking not found", 404);
-      const cancelling = parsed.status === "cancelled";
-      if (booking.status !== "pending" && !(cancelling && booking.status === "booked")) {
+      const cancelling = fields.status === "cancelled";
+      if (!QUEUED.includes(booking.status) && !(cancelling && booking.status === "booked")) {
         throw new Refused(`This date is ${booking.status}, so it can't be changed.`, 409);
       }
-      const data = await supabasePatch("booking_queue",
-        { id: `eq.${booking.id}`, status: `eq.${booking.status}` }, parsed as Record<string, unknown>);
-      if (!data.length) throw new Refused("This date just changed. Reload and try again.", 409);
+      if (booking.status === "watching") delete fields.watch; // to stop watching, cancel it
+      if (!storage.updateBooking(booking.id, booking.status, fields)) {
+        throw new Refused("This date just changed. Reload and try again.", 409);
+      }
       if (cancelling && booking.status === "booked") await runWorker(["calendar_sync.py", "--remove", booking.id]);
-      res.json(data);
+      if (!cancelling && booking.status === "watching") watchNow();
+      res.json(storage.booking(booking.id));
     } catch (err: any) {
       sendError(res, err);
     }
   });
 
-  app.delete("/api/queue/:id", async (req, res) => {
+  // --- Weekly repeats ---
+  app.get("/api/rules", (_req, res) => res.json(storage.rules()));
+
+  app.post("/api/rules", async (req, res) => {
     try {
-      // First get the booking to check status
-      const rows = await supabaseGet("booking_queue", {
-        id: `eq.${req.params.id}`,
-      });
-      if (!rows || rows.length === 0) {
-        return res.status(404).json({ error: "Booking not found" });
-      }
-      const booking = rows[0];
-      if (booking.status !== "pending" && booking.status !== "cancelled") {
-        return res
-          .status(400)
-          .json({ error: "Can only delete pending or cancelled bookings" });
-      }
-      const data = await supabaseDelete("booking_queue", {
-        id: `eq.${req.params.id}`,
-      });
-      res.json(data);
+      const { weekdays, ...rule } = insertRulesSchema.parse(req.body);
+      const taken = storage.rules().filter((r) => weekdays.includes(r.weekday));
+      if (taken.length) throw new Refused("One of those days already repeats. Remove it first to change it.", 409);
+      storage.addRules(Array.from(new Set(weekdays)).map((weekday) => ({ weekday, ...rule })));
+      const filled = await runWorker(["db.py", "apply-rules"]);
+      if (!filled.ok) throw new Error("Saved, but the coming dates could not be added yet. They will be added overnight.");
+      res.json(JSON.parse(filled.output));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      sendError(res, err);
     }
   });
+
+  app.delete("/api/rules/:id", (req, res) => res.json({ removed: storage.removeRule(req.params.id) }));
 
   // --- History ---
-  app.get("/api/history", async (_req, res) => {
-    try {
-      const data = await supabaseGet("booking_queue", {
-        "status": "in.(booked,failed,cancelled)",
-        order: "processed_at.desc.nullslast,created_at.desc",
-      });
-      res.json(data);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
+  app.get("/api/history", (_req, res) => res.json(storage.history()));
 
   // --- Settings ---
-  app.get("/api/settings", async (_req, res) => {
-    try {
-      const data = await supabaseGet("app_settings");
-      res.json(data);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
+  app.get("/api/settings", (_req, res) => res.json(storage.settings()));
 
-  app.patch("/api/settings", async (req, res) => {
+  app.patch("/api/settings", (req, res) => {
     try {
-      const parsed = upsertSettingSchema.parse(req.body);
-      const row = { value: parsed.value, updated_at: new Date().toISOString() };
-      const updated = await supabasePatch("app_settings", { key: `eq.${parsed.key}` }, row);
-      res.json(updated.length ? updated : await supabasePost("app_settings", { key: parsed.key, ...row }));
+      const { key, value } = upsertSettingSchema.parse(req.body);
+      storage.saveSetting(key, value);
+      res.json({ key, value });
     } catch (err: any) {
       sendError(res, err);
     }
   });
 
   // --- Session ---
-  app.get("/api/session", async (_req, res) => {
-    try {
-      const data = await supabaseGet("session_state", {
-        id: "eq.1",
-      });
-      res.json(data?.[0] || null);
-    } catch (err: any) {
-      res.status(500).json({ error: err.message });
-    }
-  });
+  app.get("/api/session", (_req, res) => res.json(storage.session()));
 
-  app.patch("/api/session", async (req, res) => {
+  app.patch("/api/session", (req, res) => {
     try {
-      const parsed = updateSessionSchema.parse(req.body);
-      const body: Record<string, unknown> = {
-        ...parsed,
-        updated_at: new Date().toISOString(),
-      };
-      const data = await supabasePatch(
-        "session_state",
-        { id: "eq.1" },
-        body
-      );
-      res.json(data?.[0] || data);
+      storage.saveSession(updateSessionSchema.parse(req.body));
+      res.json(storage.session());
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      sendError(res, err);
     }
   });
 

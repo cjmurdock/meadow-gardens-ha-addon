@@ -10,15 +10,17 @@ o = json.load(open(sys.argv[1]))
 # Values copied from a .env file often keep their quotes or a stray space.
 o = {k: (v.strip().strip('"').strip("'").strip() if isinstance(v, str) else v) for k, v in o.items()}
 env = {
-    "SUPABASE_URL": o.get("supabase_url", ""),
-    "SUPABASE_KEY": o.get("supabase_key", ""),
+    "SUPABASE_URL": o.get("supabase_url") or "",
+    "SUPABASE_KEY": o.get("supabase_key") or "",
     "CHRONOGOLF_USER_ID": str(o.get("chronogolf_user_id") or ""),
+    "NOTIFY_SERVICE": o.get("notify_service") or "",
     "NTFY_SERVER": o.get("ntfy_server") or "https://ntfy.sh",
-    "NTFY_TOPIC": o.get("ntfy_topic", ""),
+    "NTFY_TOPIC": o.get("ntfy_topic") or "",
     "NTFY_TOKEN": o.get("ntfy_token") or "",
     "GOOGLE_CALENDAR_ID": o.get("google_calendar_id") or "",
     "GOOGLE_APPLICATION_CREDENTIALS": o.get("google_credentials_file") or "",
     "BOOKING_LIVE_ENABLED": "1" if o.get("booking_live_enabled") else "0",
+    "MIDDAY_CHECK_TIME_UTC": o.get("midday_check_time_utc") or "19:00",
     "LOGIN_CHECK_TIME_UTC": o.get("login_check_time_utc") or "01:30",
     "BOOKING_START_TIME_UTC": o.get("booking_start_time_utc") or "01:50",
 }
@@ -37,13 +39,13 @@ if [ ! -s /data/app_password ]; then
 fi
 export APP_PASSWORD="$(cat /data/app_password)"
 
-if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_KEY" ]; then
-  echo "[SETUP] Fill in supabase_url and supabase_key on the Configuration tab, then restart." >&2
-  sleep 3600; exit 1
-fi
+# Create the queue database. The first time, this copies the old Supabase queue over.
+export MEADOW_DB=/data/meadow.db
+python3 -u /opt/meadow/worker/db.py init
+unset SUPABASE_URL SUPABASE_KEY
 echo "[START] Live booking: $([ "$BOOKING_LIVE_ENABLED" = 1 ] && echo ON || echo OFF)"
 
-cd /opt/meadow/app && node dist/index.cjs &
+cd /opt/meadow/app && node --disable-warning=ExperimentalWarning dist/index.cjs &
 WEB=$!
 cd /opt/meadow && python3 scheduler.py &
 SCHED=$!

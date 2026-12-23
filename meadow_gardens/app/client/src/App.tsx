@@ -14,6 +14,7 @@ import { Button } from "@/components/ui/button";
 import LoginPage from "@/pages/login";
 import DashboardPage from "@/pages/dashboard";
 import AddDatePage from "@/pages/add-date";
+import WeeklyPage from "@/pages/weekly";
 import HistoryPage from "@/pages/history";
 import SettingsPage from "@/pages/settings";
 import NotFound from "@/pages/not-found";
@@ -51,6 +52,7 @@ function AuthenticatedLayout() {
             <Switch>
               <Route path="/dashboard" component={DashboardPage} />
               <Route path="/add" component={AddDatePage} />
+              <Route path="/weekly" component={WeeklyPage} />
               <Route path="/history" component={HistoryPage} />
               <Route path="/settings" component={SettingsPage} />
               <Route path="/">

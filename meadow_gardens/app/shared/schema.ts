@@ -1,14 +1,17 @@
 import { z } from "zod";
 
-// Types for booking_queue table (exists in Supabase)
+// Tables are created by worker/db.py
 export interface BookingQueue {
   id: string;
   play_date: string;
-  status: "pending" | "processing" | "booked" | "failed" | "cancelled";
+  status: "pending" | "processing" | "watching" | "booked" | "failed" | "cancelled";
   time_window_start: string;
   time_window_end: string;
   player_count: number;
   notes: string | null;
+  window_only: boolean;
+  watch: boolean;
+  rule_id: string | null;
   created_at: string;
   processed_at: string | null;
   booked_time: string | null;
@@ -27,6 +30,8 @@ export const insertBookingSchema = z.object({
   time_window_end: time.default("14:00"),
   player_count: z.number().int().min(1).max(4).default(2),
   notes: z.string().nullable().optional(),
+  window_only: z.boolean().default(false),
+  watch: z.boolean().default(true),
 }).refine(windowInOrder, windowMessage);
 
 export type InsertBooking = z.infer<typeof insertBookingSchema>;
@@ -38,9 +43,31 @@ export const updateBookingSchema = z.object({
   time_window_start: time.optional(),
   time_window_end: time.optional(),
   player_count: z.number().int().min(1).max(4).optional(),
+  window_only: z.boolean().optional(),
+  watch: z.boolean().optional(),
 }).refine(windowInOrder, windowMessage);
 
 export type UpdateBooking = z.infer<typeof updateBookingSchema>;
+
+export const insertRulesSchema = z.object({
+  weekdays: z.array(z.number().int().min(0).max(6)).min(1, "Pick at least one day").max(7),
+  time_window_start: time,
+  time_window_end: time,
+  player_count: z.number().int().min(1).max(4),
+  window_only: z.boolean().default(false),
+  watch: z.boolean().default(true),
+}).refine(windowInOrder, windowMessage);
+
+export interface RepeatRule {
+  id: string;
+  weekday: number; // 0 is Sunday
+  time_window_start: string;
+  time_window_end: string;
+  player_count: number;
+  window_only: boolean;
+  watch: boolean;
+  created_at: string;
+}
 
 // Types for app_settings table
 export interface AppSetting {
@@ -50,7 +77,7 @@ export interface AppSetting {
 }
 
 export const upsertSettingSchema = z.object({
-  key: z.string(),
+  key: z.enum(["default_time_start", "default_time_end", "default_player_count"]),
   value: z.string(),
 });
 

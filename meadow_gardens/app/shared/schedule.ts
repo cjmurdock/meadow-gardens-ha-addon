@@ -18,7 +18,21 @@ export function missedRelease(playDate: string, now = new Date(), advanceDays = 
   return now >= bcInstant(playDate, -advanceDays, 18, 50);
 }
 
-/** Today's date in B.C., yyyy-MM-dd. */
+/** The B.C. calendar date of an instant, yyyy-MM-dd, wherever the browser is. */
+export function bcDate(at: Date): string {
+  return new Date(at.getTime() - BC_OFFSET_HOURS * 3600_000).toISOString().slice(0, 10);
+}
+
 export function bcToday(now = new Date()): string {
-  return new Date(now.getTime() - BC_OFFSET_HOURS * 3600_000).toISOString().slice(0, 10);
+  return bcDate(now);
+}
+
+/** Like "Fri, Dec 25", in B.C. time. */
+export function bcLabel(at: Date): string {
+  return at.toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "Etc/GMT+7" });
+}
+
+/** Openings are watched until 6 PM the evening before. */
+export function watchUntil(playDate: string): Date {
+  return bcInstant(playDate, -1, 18);
 }

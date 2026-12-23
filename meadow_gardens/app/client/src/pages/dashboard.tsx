@@ -9,16 +9,18 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Link } from "wouter";
-import { PlusCircle, CalendarDays, Users, AlertTriangle, X, Pencil } from "lucide-react";
+import { PlusCircle, CalendarDays, Users, AlertTriangle, X, Pencil, Repeat } from "lucide-react";
 import { format, parseISO, isToday, isTomorrow, startOfMonth, endOfMonth } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
+import { BookingOptions, windowOk, type Options } from "@/components/booking-options";
 import type { BookingQueue, SessionState } from "@shared/schema";
-import { missedRelease, releaseAt } from "@shared/schedule";
+import { bcDate, bcLabel, bcToday, missedRelease, releaseAt, watchUntil } from "@shared/schedule";
 
 function StatusBadge({ status }: { status: BookingQueue["status"] }) {
   const variants: Record<string, string> = {
     pending: "bg-blue-100 text-blue-700 dark:bg-blue-900/30 dark:text-blue-400",
     processing: "bg-amber-100 text-amber-700 dark:bg-amber-900/30 dark:text-amber-400",
+    watching: "bg-violet-100 text-violet-700 dark:bg-violet-900/30 dark:text-violet-400",
     booked: "bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400",
     failed: "bg-red-100 text-red-700 dark:bg-red-900/30 dark:text-red-400",
     cancelled: "bg-gray-100 text-gray-500 dark:bg-gray-800 dark:text-gray-400",
@@ -33,21 +35,32 @@ function StatusBadge({ status }: { status: BookingQueue["status"] }) {
   );
 }
 
-function ReleaseLabel({ playDate }: { playDate: string }) {
-  const release = releaseAt(playDate);
+function ReleaseLabel({ booking }: { booking: BookingQueue }) {
+  const release = releaseAt(booking.play_date);
   const muted = "text-xs text-muted-foreground";
-  if (missedRelease(playDate)) {
+  if (booking.status === "watching") {
+    return (
+      <div className={muted}>
+        <span className="font-medium text-violet-600 dark:text-violet-400">
+          Watching your window until {bcLabel(watchUntil(booking.play_date))} at 6 PM
+        </span>
+        {booking.failure_reason && <p className="mt-0.5">{booking.failure_reason}</p>}
+      </div>
+    );
+  }
+  if (booking.status === "processing") return <span className={muted}>Booking now</span>;
+  if (missedRelease(booking.play_date)) {
     return new Date() < new Date(release.getTime() + 16 * 60_000)
       ? <span className={muted}>Tonight's run is starting</span>
-      : <span className="text-xs font-medium text-red-500">Release passed, won't be tried</span>;
+      : <span className="text-xs font-medium text-red-500">The 7 PM run was missed. Cancel this and queue it again to watch for openings.</span>;
   }
-  if (isToday(release)) {
+  if (bcDate(release) === bcToday()) {
     return <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Books tonight at 7 PM</span>;
   }
-  if (isTomorrow(release)) {
+  if (bcDate(release) === bcDate(new Date(Date.now() + 86400_000))) {
     return <span className="text-xs font-medium text-amber-600 dark:text-amber-400">Books tomorrow at 7 PM</span>;
   }
-  return <span className={muted}>Books {format(release, "EEE, MMM d")} at 7 PM</span>;
+  return <span className={muted}>Books {bcLabel(release)} at 7 PM</span>;
 }
 
 function formatPlayDate(dateStr: string): string {
@@ -64,9 +77,7 @@ function formatPlayDate(dateStr: string): string {
 export default function DashboardPage() {
   const { toast } = useToast();
   const [editingBooking, setEditingBooking] = useState<BookingQueue | null>(null);
-  const [editTimeStart, setEditTimeStart] = useState("");
-  const [editTimeEnd, setEditTimeEnd] = useState("");
-  const [editPlayerCount, setEditPlayerCount] = useState(2);
+  const [editOptions, setEditOptions] = useState<Options | null>(null);
   const [editNotes, setEditNotes] = useState("");
 
   const { data: queue, isLoading: queueLoading } = useQuery<BookingQueue[]>({
@@ -77,15 +88,16 @@ export default function DashboardPage() {
     queryKey: ["/api/session"],
   });
 
+  const { data: status } = useQuery<{ watch_hold: string | null }>({ queryKey: ["/api/status"] });
+
   const { data: history } = useQuery<BookingQueue[]>({
     queryKey: ["/api/history"],
   });
 
   const openEdit = (booking: BookingQueue) => {
     setEditingBooking(booking);
-    setEditTimeStart(booking.time_window_start);
-    setEditTimeEnd(booking.time_window_end);
-    setEditPlayerCount(booking.player_count);
+    const { time_window_start, time_window_end, player_count, window_only, watch } = booking;
+    setEditOptions({ time_window_start, time_window_end, player_count, window_only, watch });
     setEditNotes(booking.notes ?? "");
   };
 
@@ -130,7 +142,7 @@ export default function DashboardPage() {
     },
   });
 
-  const pendingCount = queue?.filter((b) => b.status === "pending").length ?? 0;
+  const pendingCount = queue?.filter((b) => b.status !== "processing").length ?? 0;
   const now = new Date();
   const bookedThisMonth =
     history?.filter((b) => {
@@ -186,6 +198,13 @@ export default function DashboardPage() {
         </div>
       )}
 
+      {status?.watch_hold && !session?.is_paused && (
+        <div className="flex items-center gap-3 p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-sm text-amber-800 dark:text-amber-300">
+          <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+          <span>Watching for openings is on hold until the next session check passes. {status.watch_hold}</span>
+        </div>
+      )}
+
       {/* Header row */}
       <div className="flex items-center justify-between">
         <div>
@@ -209,7 +228,7 @@ export default function DashboardPage() {
         <Card>
           <CardContent className="p-4">
             <div className="text-xs text-muted-foreground uppercase tracking-wider mb-1">
-              Pending
+              Queued
             </div>
             <div className="text-2xl font-bold" data-testid="text-pending-count">
               {queueLoading ? <Skeleton className="h-8 w-10" /> : pendingCount}
@@ -292,7 +311,7 @@ export default function DashboardPage() {
                         </span>
                         <StatusBadge status={booking.status} />
                       </div>
-                      <div className="flex items-center gap-3 text-xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
                         <span>
                           {booking.time_window_start} – {booking.time_window_end}
                         </span>
@@ -300,15 +319,19 @@ export default function DashboardPage() {
                           <Users className="w-3 h-3" />
                           {booking.player_count} player{booking.player_count > 1 ? "s" : ""}
                         </span>
+                        {booking.rule_id && (
+                          <span className="flex items-center gap-1"><Repeat className="w-3 h-3" />Weekly</span>
+                        )}
+                        {booking.window_only && booking.status === "pending" && <span>Window only</span>}
                       </div>
-                      <ReleaseLabel playDate={booking.play_date} />
+                      <ReleaseLabel booking={booking} />
                       {booking.notes && (
                         <p className="text-xs text-muted-foreground italic">
                           {booking.notes}
                         </p>
                       )}
                     </div>
-                    {booking.status === "pending" && (
+                    {(booking.status === "pending" || booking.status === "watching") && (
                       <div className="flex items-center gap-1">
                         <Button
                           size="icon"
@@ -346,43 +369,9 @@ export default function DashboardPage() {
             </DialogTitle>
           </DialogHeader>
           <div className="space-y-4 py-2">
-            <div className="grid grid-cols-2 gap-3">
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-time-start">From</Label>
-                <Input
-                  id="edit-time-start"
-                  type="time"
-                  value={editTimeStart}
-                  onChange={(e) => setEditTimeStart(e.target.value)}
-                />
-              </div>
-              <div className="space-y-1.5">
-                <Label htmlFor="edit-time-end">To</Label>
-                <Input
-                  id="edit-time-end"
-                  type="time"
-                  value={editTimeEnd}
-                  onChange={(e) => setEditTimeEnd(e.target.value)}
-                />
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <Label>Players</Label>
-              <div className="flex gap-2">
-                {[1, 2, 3, 4].map((n) => (
-                  <Button
-                    key={n}
-                    type="button"
-                    variant={editPlayerCount === n ? "default" : "outline"}
-                    size="sm"
-                    className="flex-1"
-                    onClick={() => setEditPlayerCount(n)}
-                  >
-                    {n}
-                  </Button>
-                ))}
-              </div>
-            </div>
+            {editOptions && (
+              <BookingOptions value={editOptions} onChange={setEditOptions} released={editingBooking?.status === "watching"} />
+            )}
             <div className="space-y-1.5">
               <Label htmlFor="edit-notes">Notes (optional)</Label>
               <Input
@@ -398,17 +387,12 @@ export default function DashboardPage() {
               Cancel
             </Button>
             <Button
-              disabled={editMutation.isPending}
+              disabled={editMutation.isPending || !editOptions || !windowOk(editOptions)}
               onClick={() => {
                 if (!editingBooking) return;
                 editMutation.mutate({
                   id: editingBooking.id,
-                  data: {
-                    time_window_start: editTimeStart,
-                    time_window_end: editTimeEnd,
-                    player_count: editPlayerCount,
-                    notes: editNotes || null,
-                  },
+                  data: { ...editOptions, notes: editNotes || null },
                 });
               }}
             >
