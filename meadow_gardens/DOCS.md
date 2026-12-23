@@ -14,6 +14,7 @@ Avoid restarting the add-on or updating Home Assistant between 6:25 and 7:16 PM.
 - After 7 PM, with **Keep watching** on: a date that wasn't booked is booked as soon as a time inside the window opens, until 6 PM the evening before.
 - If you were booked outside your window, you get an alert when a time inside it opens. The add-on never cancels or swaps a booking.
 - A date that Chronogolf has already opened can still be added. It is watched right away.
+- Event days, such as a shotgun start where every group tees off at once, are never booked or watched. You get an alert saying so.
 - **Weekly** queues the same days every week, about four weeks ahead. Cancel a date on the Dashboard to skip that week.
 
 ## Alerts that need you
@@ -22,7 +23,7 @@ Avoid restarting the add-on or updating Home Assistant between 6:25 and 7:16 PM.
 - **Watching stopped**: Chronogolf refused a request. Watching starts again after the next session check passes.
 
 ## Setup
-1. On the Configuration tab, fill in your Chronogolf user ID and `notify_service` (your phone's notify action, such as `mobile_app_my_phone`).
+1. On the Configuration tab, fill in your Chronogolf user ID and where alerts go: `ntfy_topic`, `notify_service` (your phone's notify action, such as `mobile_app_my_phone`), or both.
 2. Open **Tee Times** in the sidebar, go to **Settings**, and press **Send test** to try the alert.
 3. Paste your Chronogolf session: the `cookie:` request header from Chrome DevTools (Network tab, any chronogolf.com request) or a JSON cookie export. Press **Check now**.
 4. Turn on **booking_live_enabled** once the check passes and any other booking automation is off. Two workers must never book the same date.
@@ -35,4 +36,4 @@ The queue, settings and session live in this add-on's private data folder on you
 
 Versions before 1.2 kept the queue in Supabase. If `supabase_url` and `supabase_key` are filled in, the first start of 1.2 copies everything over once. After that they are not used and can be cleared.
 
-ntfy is optional. When `notify_service` is set, it is only a backup and carries no booking details.
+Alerts go to ntfy when `ntfy_topic` is set. If ntfy can't be reached, or no topic is set, they go to `notify_service`. Anyone who knows or guesses an ntfy.sh topic name can read its alerts, which include booking references.

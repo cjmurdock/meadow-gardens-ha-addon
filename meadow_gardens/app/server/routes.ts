@@ -114,13 +114,15 @@ export async function registerRoutes(
 
   app.post("/api/alerts/test", async (_req, res) => {
     const result = await runWorker(["notify.py", "--test"]);
-    res.status(result.ok ? 200 : 502).json(result.ok ? result : { error: "The alert was not accepted. Check notify_service on the Configuration tab.", ...result });
+    res.status(result.ok ? 200 : 502).json(result.ok ? result : { error: "The alert was not accepted. Check ntfy_topic and notify_service on the Configuration tab.", ...result });
   });
 
   app.get("/api/status", (_req, res) => {
     res.json({
-      alerts: process.env.NOTIFY_SERVICE ? `Home Assistant: ${process.env.NOTIFY_SERVICE}`
-        : process.env.NTFY_TOPIC ? `ntfy: ${process.env.NTFY_TOPIC}` : null,
+      alerts: [
+        process.env.NTFY_TOPIC && `ntfy (${process.env.NTFY_TOPIC})`,
+        process.env.NOTIFY_SERVICE && "Home Assistant app",
+      ].filter(Boolean).join(", with a backup through the ") || null,
       watch_hold: storage.watchHold(),
     });
   });

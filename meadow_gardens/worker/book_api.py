@@ -17,6 +17,7 @@ The requests run inside a signed-in browser page (see session.py).
 import asyncio
 import os
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import db
@@ -51,6 +52,8 @@ RESUME_BY          = (18, 58)               # last moment a paused system can be
 MAX_SLOT_ATTEMPTS  = 30
 MAX_REJECTIONS     = 5                      # held but refused: the request is the problem, not the slot
 SLOT_RETRY_AFTER   = timedelta(seconds=60)
+SHOTGUN_GROUPS     = 4                      # this many listings at one start time means an event
+EVENT_SURE_AFTER   = 15                     # seconds of seeing only an event before giving up on the date
 
 
 def now_bc():
@@ -132,13 +135,39 @@ async def list_teetimes(page, date_str, player_count=2):
     return result
 
 
+def event_times(teetimes):
+    """Ids of listings that belong to an event: a special format, or a shotgun start, where
+    many groups share one start time. (Two groups at once is just a two-tee start.)"""
+    starts = Counter(t["start_time"] for t in teetimes)
+    return {t["id"] for t in teetimes
+            if t.get("format") not in ("normal", None) or starts[t["start_time"]] >= SHOTGUN_GROUPS}
+
+
+def event_day(teetimes):
+    """What to tell Cameron when every listing belongs to an event; None on any other day."""
+    if not teetimes or len(event_times(teetimes)) < len(teetimes):
+        return None
+    starts = sorted({t["start_time"] for t in teetimes}, key=time_window_minutes)
+    when = parse_start_time(starts[0])[1]
+    return ("Looks like an event day: " + (f"all {len(teetimes)} tee times start at {when}" if len(starts) == 1
+                                           else f"all {len(teetimes)} tee times are held for an event"))
+
+
+def describe_listing(teetimes):
+    """One line for the log: how many are open, full or taken by an event."""
+    events = event_times(teetimes)
+    full = sum(bool(t.get("out_of_capacity")) for t in teetimes if t["id"] not in events)
+    text = f"{len(teetimes)} listed: {len(teetimes) - len(events) - full} open, {full} full, {len(events)} event"
+    formats = sorted({str(t.get("format")) for t in teetimes if t["id"] in events})
+    return text + (f" (format {', '.join(formats)})" if formats else "")
+
+
 def open_slots(teetimes, time_start, time_end, window_only=False):
     """Bookable times: inside the window earliest first, then (unless window_only) the nearest to it."""
     lo, hi = time_window_minutes(time_start), time_window_minutes(time_end)
-    slots = []
+    slots, events = [], event_times(teetimes)
     for t in teetimes:
-        # out_of_capacity is judged for the players in the request; events have another format.
-        if t.get("out_of_capacity") or t.get("format") not in ("normal", None):
+        if t.get("out_of_capacity") or t["id"] in events:  # capacity is judged for the players asked for
             continue
         minutes, display = parse_start_time(t["start_time"])
         distance = max(lo - minutes, minutes - hi, 0)
@@ -482,8 +511,11 @@ async def find_and_book(page, date_str, time_start, time_end, player_count, wind
             fresh = [s for s in slots if s["id"] not in tries["last"]
                      or now_bc() - tries["last"][s["id"]] >= SLOT_RETRY_AFTER]
             inside = sum(s["distance"] == 0 for s in slots)
-            state = (f"{len(listing['teetimes'])} listed, {inside} open inside {time_start}–{time_end}"
-                     + ("" if window_only else f", {len(slots) - inside} outside"))
+            state = f"{describe_listing(listing['teetimes'])}; {inside} open inside {time_start}–{time_end}"
+            event = event_day(listing["teetimes"])
+            if event and not tries["log"] and (now_bc() - started).total_seconds() >= EVENT_SURE_AFTER:
+                print(f"[LIST] Look {looks}: {state}")
+                return outcome(error=event, event=True)
             if fresh:
                 print(f"[LIST] Look {looks}: {state}")
                 done = await try_slots(page, fresh, player_count, tries, deadline)
@@ -626,9 +658,14 @@ def save_booked(booking, result):
                    title="Calendar not updated", priority="default", tags="calendar")
 
 
-def save_missed(booking, error, uncertain=False):
+def save_missed(booking, error, uncertain=False, event=False):
     date = booking["play_date"]
     print(f"[FAILED] {error}")
+    if event:
+        record(booking["id"], status="failed", failure_reason=error)
+        send_alert(f"{date}: {error}. Nothing was booked, and this date isn't being watched.",
+                   title="Event day, not booked", tags="triangular_flag_on_post")
+        return
     if uncertain:
         record(booking["id"], status="failed", failure_reason=error)
         send_alert(f"{date}: {error}", title="Check Chronogolf now", priority="urgent", tags="x")
@@ -682,7 +719,7 @@ async def main():
     if result["success"]:
         save_booked(booking, result)
     else:
-        save_missed(booking, result["error"], result["uncertain"])
+        save_missed(booking, result["error"], result["uncertain"], bool(result.get("event")))
 
 
 if __name__ == "__main__":

@@ -64,9 +64,11 @@ class Page:
 
 
 def times(*starts, full=False, **extra):
-    return {"ok": True, "teetimes": [{"id": t, "start_time": t, "out_of_capacity": full, "format": "normal", **extra}
-                                     for t in starts]}
+    return {"ok": True, "teetimes": [{"id": t if starts.count(t) == 1 else f"{t}#{n}", "start_time": t, "out_of_capacity": full, "format": "normal", **extra}
+                                     for n, t in enumerate(starts)]}
 
+
+SHOTGUN = times(*["11:00"] * 32)  # Jan 1, 2027 looked like this
 
 NOT_OPEN = {"notOpen": True, "opens": "19:00"}
 HOLD_TIMEOUT = {"ok": False, "step": "freeze", "status": 0, "error": "TimeoutError"}
@@ -143,6 +145,25 @@ class FindAndBook(unittest.TestCase):
         self.go([{"error": "HTTP 422", "status": 422}, times("12:00")], players=4)
         self.assertEqual([len(a) for a in self.page.asked], [4, 2])
 
+    def test_event_day_is_named_and_never_booked(self):
+        for listing, words in ((SHOTGUN, "all 32 tee times start at 11:00 AM"),
+                               (times(*["11:00"] * 32, full=True), "all 32 tee times start at 11:00 AM"),
+                               (times("09:00", "09:09", format="shotgun"), "held for an event")):
+            r = self.go([listing], start="08:00")
+            self.assertTrue(r["event"])
+            self.assertIn(words, r["error"])
+            self.assertEqual(self.page.tried, [])
+            self.assertLess(self.clock.now, Clock("19:00:30")())
+
+    def test_event_seen_for_a_moment_does_not_end_the_run(self):
+        self.assertTrue(self.go([SHOTGUN] * 5 + [times("12:00")])["success"])
+
+    def test_books_around_a_morning_event(self):
+        day = times(*["09:00"] * 18, "13:00", "13:00", "13:09")
+        r = self.go([day], start="08:00")
+        self.assertEqual(r["time"], "1:00 PM")
+        self.assertEqual(b.describe_listing(day["teetimes"]), "21 listed: 3 open, 0 full, 18 event (format normal)")
+
     def test_skips_events(self):
         self.assertEqual(b.open_slots(times("12:00", format="shotgun")["teetimes"], "12:00", "14:00"), [])
 
@@ -213,6 +234,11 @@ class Main(unittest.TestCase):
         self.assertEqual(self.alert.call_args.kwargs["priority"], "urgent")
         self.assertEqual(self.saved()["status"], "failed")  # never watched: it could book twice
         self.calendar.assert_not_called()
+
+    def test_event_day_is_not_watched(self):
+        self.go(result=b.outcome(error="Looks like an event day", event=True))
+        self.assertEqual(self.saved()["status"], "failed")
+        self.assertIn("isn't being watched", self.alert.call_args.args[0])
 
     def test_miss_is_watched_unless_turned_off(self):
         for flag, status in ((1, "watching"), (0, "failed")):
@@ -386,6 +412,14 @@ class Watching(TempDb):
         self.assertEqual((self.status(self.DAY), self.page.tried), ("watching", []))
         self.alert.assert_not_called()
 
+    def test_event_day_stops_watching_once(self):
+        self.add(self.DAY, "watching", time_window_start="08:00")
+        self.go([SHOTGUN])
+        self.assertEqual((self.status(self.DAY), self.page.tried), ("failed", []))
+        self.assertIn("11:00 AM", self.alert.call_args.args[0])
+        self.go([SHOTGUN])
+        self.launched.assert_not_called()
+
     def test_lost_slot_keeps_watching_quietly(self):
         self.add(self.DAY, "watching")
         self.go([times("12:08")], {"12:08": HOLD_TIMEOUT})
@@ -475,30 +509,33 @@ class Scheduling(TempDb):
 
 
 class Alerts(unittest.TestCase):
-    HA = {"NOTIFY_SERVICE": "notify.phone", "SUPERVISOR_TOKEN": "t", "HOSTNAME": "abc-meadow-gardens", "NTFY_TOPIC": "topic"}
+    BOTH = {"NOTIFY_SERVICE": "notify.phone", "SUPERVISOR_TOKEN": "t", "HOSTNAME": "abc-meadow-gardens",
+            "NTFY_SERVER": "https://ntfy.sh", "NTFY_TOPIC": "topic"}
 
-    def go(self, env, *answers):
-        with patch.dict(os.environ, env), patch.object(notify.time, "sleep"), \
-                patch.object(notify.requests, "post", side_effect=[Mock(ok=a < 300, status_code=a, text="") for a in answers]) as post:
-            sent = notify.send_alert("Booked at noon (Ref: X)", title="Booked", priority="urgent")
-        return sent, post.call_args_list
+    def go(self, answers, **changes):
+        with patch.dict(os.environ, {**self.BOTH, **changes}), patch.object(notify.time, "sleep"), \
+                patch.object(notify.requests, "post",
+                             side_effect=[Mock(ok=a < 300, status_code=a, text="") for a in answers]) as post:
+            sent = notify.send_alert("Booked at noon", title="Booked", priority="urgent", tags="golf")
+        return sent, [c.args[0] for c in post.call_args_list], post.call_args
 
-    def test_home_assistant_first(self):
-        sent, calls = self.go(self.HA, 200)
-        self.assertTrue(sent)
-        self.assertEqual(calls[0].args[0], "http://supervisor/core/api/services/notify/phone")
-        data = calls[0].kwargs["json"]["data"]
-        self.assertEqual((data["url"], data["push"]["interruption-level"]), ("/abc_meadow_gardens", "time-sensitive"))
+    def test_ntfy_first_and_only_once(self):
+        sent, urls, call = self.go([200])
+        self.assertEqual((sent, urls), (True, ["https://ntfy.sh/topic"]))
+        self.assertEqual((call.kwargs["data"], call.kwargs["headers"]),
+                         (b"Booked at noon", {"Title": "Booked", "Priority": "urgent", "Tags": "golf"}))
 
-    def test_backup_alert_has_no_details(self):
-        sent, calls = self.go(self.HA, 500, 500, 500, 200)
-        self.assertTrue(sent)
-        self.assertNotIn(b"noon", calls[-1].kwargs["data"])
+    def test_home_assistant_is_the_backup(self):
+        for answers in ([500, 500, 500, 200], [429, 200]):
+            sent, urls, call = self.go(answers)
+            self.assertTrue(sent)
+            self.assertEqual(urls[-1], "http://supervisor/core/api/services/notify/phone")
+            self.assertEqual(call.kwargs["json"]["message"], "Booked at noon")
+            self.assertEqual(call.kwargs["json"]["data"]["push"]["interruption-level"], "time-sensitive")
 
-    def test_ntfy_alone_and_nothing_at_all(self):
-        bare = {"NOTIFY_SERVICE": "", "NTFY_TOPIC": "topic"}
-        self.assertIn(b"noon", self.go(bare, 200)[1][0].kwargs["data"])
-        self.assertFalse(self.go({"NOTIFY_SERVICE": "", "NTFY_TOPIC": ""})[0])
+    def test_home_assistant_alone_and_nothing_at_all(self):
+        self.assertEqual(len(self.go([200], NTFY_TOPIC="")[1]), 1)
+        self.assertEqual(self.go([], NTFY_TOPIC="", NOTIFY_SERVICE="")[:2], (False, []))
 
 
 class Misc(unittest.TestCase):

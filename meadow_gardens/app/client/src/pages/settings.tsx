@@ -275,7 +275,7 @@ export default function SettingsPage() {
           </h2>
           <div className="flex items-center justify-between gap-3">
             <div className="text-sm min-w-0 break-words" data-testid="text-alerts">
-              {status ? status.alerts ?? "Not set up. Fill in notify_service on the add-on's Configuration tab." : ""}
+              {status ? status.alerts ?? "Not set up. Fill in ntfy_topic or notify_service on the add-on's Configuration tab." : ""}
             </div>
             <Button size="sm" variant="outline" onClick={() => testAlert.mutate()} disabled={!status?.alerts || testAlert.isPending}
               data-testid="button-test-alert">

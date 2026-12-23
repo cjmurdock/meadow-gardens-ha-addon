@@ -13,7 +13,7 @@ import sys
 from datetime import timedelta
 
 import db
-from book_api import RELEASE_TIME, list_teetimes, now_bc, open_slots, pause_for_session, save_health
+from book_api import RELEASE_TIME, describe_listing, list_teetimes, now_bc, pause_for_session, save_health
 from notify import send_alert
 from session import SessionRequired, open_dashboard
 
@@ -23,8 +23,7 @@ async def probe(page, date_str, players, label):
     r = await list_teetimes(page, date_str, players)
     if r.get("ok"):
         times = sorted(t.get("start_time", "") for t in r["teetimes"])
-        n = len(open_slots(r["teetimes"], "00:00", "23:59"))
-        text = f"{len(times)} tee times ({times[0]}–{times[-1]}), {n} open for {players}"
+        text = f"{describe_listing(r['teetimes'])} for {players} ({times[0]}–{times[-1]})"
     elif r.get("notOpen"):
         text = f"not open yet, opens at {r['opens']}"
     elif r.get("empty"):

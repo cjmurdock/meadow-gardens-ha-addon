@@ -13,7 +13,7 @@ import os
 from datetime import timedelta
 
 import db
-from book_api import (list_teetimes, now_bc, open_slots, save_booked, save_missed,
+from book_api import (describe_listing, event_day, list_teetimes, now_bc, open_slots, save_booked, save_missed,
                       time_window_minutes, try_slots, watch_until)
 from notify import send_alert
 from session import SessionRequired, open_dashboard
@@ -52,14 +52,22 @@ def to_watch():
 
 
 async def open_in_window(page, row):
+    """(open times inside the window, event description or None). Logs why when there are none."""
     listing = await list_teetimes(page, row["play_date"], row["player_count"])
-    if listing.get("error"):
-        print(f"[WATCH] {row['play_date']}: {listing['error']}")
-    return open_slots(listing.get("teetimes") or [], row["time_window_start"], row["time_window_end"], window_only=True)
+    teetimes = listing.get("teetimes") or []
+    slots = open_slots(teetimes, row["time_window_start"], row["time_window_end"], window_only=True)
+    if not slots:
+        why = describe_listing(teetimes) if teetimes else listing.get("error") or "no tee times listed"
+        print(f"[WATCH] {row['play_date']}: nothing in {row['time_window_start']}–{row['time_window_end']} ({why})")
+    return slots, event_day(teetimes)
 
 
 async def book_opening(page, row):
-    slots = await open_in_window(page, row)
+    slots, event = await open_in_window(page, row)
+    if event:
+        if db.claim(row["id"], "watching"):
+            save_missed(row, event, event=True)
+        return
     if not slots:
         return
     print(f"[WATCH] {row['play_date']}: open now: {', '.join(s['display'] for s in slots)}")
@@ -85,7 +93,7 @@ async def book_opening(page, row):
 
 
 async def suggest_better(page, row):
-    slots = await open_in_window(page, row)
+    slots, _ = await open_in_window(page, row)
     seen = (row["better_time"] or "").split(",")
     new = [s["display"] for s in slots if s["display"] not in seen]
     if not new:
