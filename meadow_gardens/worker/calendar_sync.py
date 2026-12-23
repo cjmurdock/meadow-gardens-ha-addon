@@ -1,4 +1,4 @@
-"""Independent Google Calendar integration; retries do not rebook tee times."""
+"""Google Calendar events for confirmed bookings. Never contacts Chronogolf."""
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -6,11 +6,15 @@ from uuid import NAMESPACE_URL, uuid5
 from urllib.parse import quote
 
 
+def event_id(booking_id):
+    return uuid5(NAMESPACE_URL, f"meadow-gardens:{booking_id}").hex
+
+
 def event_body(booking_id, day, time_label, reference):
     start = datetime.strptime(f"{day} {time_label}", "%Y-%m-%d %I:%M %p")
     start = start.replace(tzinfo=timezone(timedelta(hours=-7)))
     return {
-        "id": uuid5(NAMESPACE_URL, f"meadow-gardens:{booking_id}").hex,
+        "id": event_id(booking_id),
         "summary": "Golf at Meadow Gardens",
         "location": "Meadow Gardens Golf Club",
         "description": f"Booking reference: {reference}" if reference else "Booked tee time.",
@@ -19,12 +23,13 @@ def event_body(booking_id, day, time_label, reference):
     }
 
 
-def sync_booking(booking_id, day, time_label, reference):
+def connect():
+    """(signed-in client, events URL), or None when the calendar is not set up."""
     calendar_id = os.environ.get("GOOGLE_CALENDAR_ID")
     credentials_file = os.environ.get("GOOGLE_APPLICATION_CREDENTIALS")
     if not calendar_id and not credentials_file:
         print("[CALENDAR] Not configured")
-        return
+        return None
     if not calendar_id or not credentials_file:
         raise ValueError("Both Calendar variables must be set")
     from google.oauth2.service_account import Credentials
@@ -32,15 +37,35 @@ def sync_booking(booking_id, day, time_label, reference):
     creds = Credentials.from_service_account_file(
         credentials_file, scopes=["https://www.googleapis.com/auth/calendar.events"]
     )
-    events = f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar_id, safe='')}/events"
+    return AuthorizedSession(creds), f"https://www.googleapis.com/calendar/v3/calendars/{quote(calendar_id, safe='')}/events"
+
+
+def sync_booking(booking_id, day, time_label, reference):
+    connection = connect()
+    if not connection:
+        return
+    client, events = connection
     body = event_body(booking_id, day, time_label, reference)
-    with AuthorizedSession(creds) as client:
+    with client:
         response = client.post(events, json=body, timeout=20)
         if response.status_code == 409:
-            client.get(f"{events}/{body['id']}", timeout=20).raise_for_status()
-        else:
+            # This date was booked before (maybe cancelled since): bring that event up to date.
+            response = client.put(f"{events}/{body['id']}", json={**body, "status": "confirmed"}, timeout=20)
+        response.raise_for_status()
+    print("[CALENDAR] Event saved")
+
+
+def remove_booking(booking_id):
+    """Delete the event this add-on made for a booking; fine if there is none."""
+    connection = connect()
+    if not connection:
+        return
+    client, events = connection
+    with client:
+        response = client.delete(f"{events}/{event_id(booking_id)}", timeout=20)
+        if response.status_code not in (404, 410):
             response.raise_for_status()
-    print("[CALENDAR] Event present")
+    print("[CALENDAR] Event removed" if response.ok else "[CALENDAR] No event to remove")
 
 
 def test_calendar():
@@ -87,13 +112,14 @@ def test_calendar():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--test"]:
         sys.exit(test_calendar())
-    if len(sys.argv) != 2:
-        sys.exit("Usage: calendar_sync.py BOOKED_QUEUE_UUID")
     from uuid import UUID
-    from book_api import supabase_get
-    row_id = str(UUID(sys.argv[1]))
-    rows = supabase_get("booking_queue", {"id": f"eq.{row_id}", "status": "eq.booked"})
-    if not rows:
+    if len(sys.argv) == 3 and sys.argv[1] == "--remove":
+        remove_booking(str(UUID(sys.argv[2])))
+        sys.exit(0)
+    if len(sys.argv) != 2:
+        sys.exit("Usage: calendar_sync.py [--remove] QUEUE_UUID | --test")
+    import db
+    row = db.get_booking(str(UUID(sys.argv[1])))
+    if not row or row["status"] != "booked":
         sys.exit("No confirmed queue row found")
-    row = rows[0]
-    sync_booking(row_id, row["play_date"], row["booked_time"], row.get("booked_ref"))
+    sync_booking(row["id"], row["play_date"], row["booked_time"], row.get("booked_ref"))

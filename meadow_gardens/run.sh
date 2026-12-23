@@ -30,7 +30,7 @@ PY
 # Only the Supervisor's ingress proxy can reach this port (no host ports are
 # published), and the server trusts that proxy's address for sign-in.
 export HOST=0.0.0.0 PORT=5001 INGRESS_TRUST=1
-export CHRONOGOLF_COOKIES_FILE=/data/cookies.json BOOKING_STATE_DIR=/data/state BOOKING_PRIVATE_SCREENSHOTS=0
+export CHRONOGOLF_COOKIES_FILE=/data/cookies.json BOOKING_STATE_DIR=/data/state
 if [ ! -s /data/app_password ]; then
   python3 -c 'import secrets; print(secrets.token_urlsafe(32))' > /data/app_password
   chmod 600 /data/app_password

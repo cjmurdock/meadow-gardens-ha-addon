@@ -173,6 +173,18 @@ export default function SettingsPage() {
       queryKey: ["/api/session"],
     });
 
+  const checkMutation = useMutation({
+    mutationFn: async () => (await apiRequest("POST", "/api/session/check")).json() as Promise<{ ok: boolean; output: string }>,
+    onSuccess: ({ ok, output }) => {
+      queryClient.invalidateQueries({ queryKey: ["/api/session"] });
+      const last = output.split("\n").filter((l) => l.startsWith("[CHECK]")).pop()?.replace("[CHECK] ", "");
+      toast(ok
+        ? { title: "Session works", description: "Chronogolf accepted the saved session." }
+        : { title: "Session check failed", description: last, variant: "destructive" });
+    },
+    onError: (err: Error) => toast({ title: "Check not run", description: err.message, variant: "destructive" }),
+  });
+
   const markHealthyMutation = useMutation({
     mutationFn: async () => {
       await apiRequest("PATCH", "/api/session", { is_healthy: true });
@@ -192,7 +204,7 @@ export default function SettingsPage() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/session"] });
-      toast({ title: "Session unpaused" });
+      toast({ title: "Booking resumed" });
     },
   });
 
@@ -248,7 +260,7 @@ export default function SettingsPage() {
         </CardContent>
       </Card>
 
-      {/* Notifications (read-only for now) */}
+      {/* Notifications: set on the add-on Configuration tab */}
       <Card>
         <CardContent className="p-5 space-y-4">
           <h2 className="text-sm font-semibold uppercase tracking-wider text-muted-foreground">
@@ -264,16 +276,6 @@ export default function SettingsPage() {
                 </label>
                 <div className="text-sm text-foreground bg-muted/50 rounded-md px-3 py-2">
                   {settings?.find((s) => s.key === "ntfy_topic")?.value || (
-                    <span className="text-muted-foreground">Not configured</span>
-                  )}
-                </div>
-              </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-muted-foreground uppercase tracking-wider">
-                  Email
-                </label>
-                <div className="text-sm text-foreground bg-muted/50 rounded-md px-3 py-2">
-                  {settings?.find((s) => s.key === "email")?.value || (
                     <span className="text-muted-foreground">Not configured</span>
                   )}
                 </div>
@@ -322,6 +324,15 @@ export default function SettingsPage() {
                   </div>
                 </div>
                 <div className="flex gap-2">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => checkMutation.mutate()}
+                    disabled={checkMutation.isPending}
+                    data-testid="button-check-session"
+                  >
+                    {checkMutation.isPending ? "Checking..." : "Check now"}
+                  </Button>
                   {!session.is_healthy && !session.is_paused && (
                     <Button
                       size="sm"
@@ -341,7 +352,7 @@ export default function SettingsPage() {
                       disabled={unpauseMutation.isPending}
                       data-testid="button-settings-unpause"
                     >
-                      Unpause
+                      Resume
                     </Button>
                   )}
                 </div>

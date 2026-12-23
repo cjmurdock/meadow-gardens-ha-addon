@@ -8,8 +8,9 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useToast } from "@/hooks/use-toast";
-import { format, isBefore, startOfDay } from "date-fns";
+import { format } from "date-fns";
 import type { BookingQueue } from "@shared/schema";
+import { missedRelease, releaseAt } from "@shared/schedule";
 
 export default function AddDatePage() {
   const [selectedDate, setSelectedDate] = useState<Date | undefined>(undefined);
@@ -71,20 +72,13 @@ export default function AddDatePage() {
     },
   });
 
-  const today = startOfDay(new Date());
-
   const isDateDisabled = (date: Date) => {
-    if (isBefore(date, today)) return true;
-    const formatted = format(date, "yyyy-MM-dd");
-    return existingDates.has(formatted);
+    const playDate = format(date, "yyyy-MM-dd");
+    return missedRelease(playDate) || existingDates.has(playDate);
   };
 
-  const canSubmit =
-    selectedDate &&
-    !isBefore(selectedDate, today) &&
-    timeStart &&
-    timeEnd &&
-    !addMutation.isPending;
+  const windowOk = timeStart && timeEnd && timeStart < timeEnd;
+  const canSubmit = selectedDate && !isDateDisabled(selectedDate) && windowOk && !addMutation.isPending;
 
   return (
     <div className="p-4 md:p-6 max-w-2xl mx-auto space-y-6">
@@ -124,6 +118,9 @@ export default function AddDatePage() {
               <div className="font-semibold text-sm">
                 {format(selectedDate, "EEEE, MMMM d, yyyy")}
               </div>
+              <div className="text-xs text-muted-foreground mt-1">
+                Books {format(releaseAt(format(selectedDate, "yyyy-MM-dd")), "EEE, MMM d")} at 7 PM
+              </div>
             </div>
           )}
 
@@ -147,6 +144,9 @@ export default function AddDatePage() {
                 data-testid="input-time-end"
               />
             </div>
+            {!windowOk && (
+              <p className="text-xs text-red-500">The window must end after it starts.</p>
+            )}
           </div>
 
           {/* Player count */}

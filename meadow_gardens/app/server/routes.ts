@@ -1,5 +1,6 @@
 import type { Express, Request, Response, NextFunction } from "express";
-import { createServer, type Server } from "http";
+import type { Server } from "http";
+import { execFile } from "child_process";
 import fs from "fs";
 import path from "path";
 import {
@@ -8,6 +9,8 @@ import {
   upsertSettingSchema,
   updateSessionSchema,
 } from "@shared/schema";
+import { bcToday, bcInstant, missedRelease } from "@shared/schedule";
+import { ZodError } from "zod";
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_KEY;
@@ -96,6 +99,31 @@ async function supabaseDelete(table: string, params: Record<string, string>) {
   return res.json();
 }
 
+// --- Helpers ---
+
+const WORKER_DIR = process.env.WORKER_DIR || "/opt/meadow/worker";
+
+function runWorker(args: string[], timeout = 60000): Promise<{ ok: boolean; output: string }> {
+  return new Promise((resolve) => {
+    execFile("python3", args, { cwd: WORKER_DIR, timeout }, (err, stdout, stderr) => {
+      const output = (stdout + stderr).trim();
+      if (output) console.log(output);
+      resolve({ ok: !err, output });
+    });
+  });
+}
+
+class Refused extends Error {
+  constructor(message: string, public status = 400) { super(message); }
+}
+
+function sendError(res: Response, err: any) {
+  if (err instanceof ZodError) return res.status(400).json({ error: err.issues.map((i) => i.message).join("; ") });
+  if (err instanceof Refused) return res.status(err.status).json({ error: err.message });
+  console.error(err);
+  res.status(500).json({ error: err.message });
+}
+
 // --- Auth middleware ---
 
 // Home Assistant Ingress: the Supervisor proxy (172.30.32.2) has already
@@ -128,18 +156,6 @@ export async function registerRoutes(
     return res.status(401).json({ error: "Invalid password" });
   });
 
-  // Calendar connection test: creates and deletes a labelled test event.
-  app.post("/api/calendar/test", authMiddleware, (_req, res) => {
-    import("child_process").then(({ execFile }) => {
-      execFile("python3", ["calendar_sync.py", "--test"], { cwd: "/opt/meadow/worker", timeout: 60000 },
-        (err, stdout, stderr) => {
-          const output = (stdout + stderr).trim();
-          console.log(output);
-          res.status(err ? 500 : 200).json({ ok: !err, output });
-        });
-    });
-  });
-
   app.get("/api/auth/session", (req, res) => {
     res.json({ authenticated: isTrustedIngress(req) });
   });
@@ -148,6 +164,28 @@ export async function registerRoutes(
   app.use("/api", (req, res, next) => {
     if (req.path === "/auth/login" || req.path === "/auth/session") return next();
     authMiddleware(req, res, next);
+  });
+
+  // Calendar connection test: creates and deletes a labelled test event.
+  app.post("/api/calendar/test", async (_req, res) => {
+    const result = await runWorker(["calendar_sync.py", "--test"]);
+    res.status(result.ok ? 200 : 500).json(result);
+  });
+
+  // Read-only session check. Kept clear of the nightly run.
+  app.post("/api/session/check", async (_req, res) => {
+    const today = bcToday();
+    const now = new Date();
+    if (now >= bcInstant(today, 0, 18, 25) && now < bcInstant(today, 0, 19, 16)) {
+      return res.status(409).json({ error: "The nightly run is close or under way. Try again after 7:16 PM." });
+    }
+    const result = await runWorker(["check_login.py"], 120000);
+    if (result.ok) {
+      const at = new Date().toISOString();
+      await supabasePatch("session_state", { id: "eq.1" }, { is_healthy: true, last_login: at, updated_at: at })
+        .catch((err) => console.error(err.message));
+    }
+    res.json(result);
   });
 
   // --- Queue ---
@@ -165,32 +203,42 @@ export async function registerRoutes(
 
   app.post("/api/queue", async (req, res) => {
     try {
-      const parsed = insertBookingSchema.parse(req.body);
-      const data = await supabasePost("booking_queue", {
-        play_date: parsed.play_date,
-        time_window_start: parsed.time_window_start,
-        time_window_end: parsed.time_window_end,
-        player_count: parsed.player_count,
-        notes: parsed.notes || null,
-        status: "pending",
-      });
-      res.json(data);
+      const { notes, ...booking } = insertBookingSchema.parse(req.body);
+      if (missedRelease(booking.play_date)) {
+        throw new Refused("Chronogolf has already opened this date, so the 7 PM run won't try it. Book it on Chronogolf.");
+      }
+      const fields = { ...booking, notes: notes || null, status: "pending" };
+      // One row per date: queueing a cancelled or failed date again reuses its row.
+      const [existing] = await supabaseGet("booking_queue", { play_date: `eq.${booking.play_date}` });
+      if (!existing) return res.json(await supabasePost("booking_queue", fields));
+      if (!["cancelled", "failed"].includes(existing.status)) {
+        throw new Refused(existing.status === "booked"
+          ? `Already booked at ${existing.booked_time}. If you cancelled it on Chronogolf, mark it cancelled in History first.`
+          : "This date is already in the queue.", 409);
+      }
+      res.json(await supabasePatch("booking_queue", { id: `eq.${existing.id}`, status: `eq.${existing.status}` },
+        { ...fields, processed_at: null, booked_time: null, booked_ref: null, failure_reason: null }));
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      sendError(res, err);
     }
   });
 
   app.patch("/api/queue/:id", async (req, res) => {
     try {
       const parsed = updateBookingSchema.parse(req.body);
-      const data = await supabasePatch(
-        "booking_queue",
-        { id: `eq.${req.params.id}` },
-        parsed as Record<string, unknown>
-      );
+      const [booking] = await supabaseGet("booking_queue", { id: `eq.${req.params.id}` });
+      if (!booking) throw new Refused("Booking not found", 404);
+      const cancelling = parsed.status === "cancelled";
+      if (booking.status !== "pending" && !(cancelling && booking.status === "booked")) {
+        throw new Refused(`This date is ${booking.status}, so it can't be changed.`, 409);
+      }
+      const data = await supabasePatch("booking_queue",
+        { id: `eq.${booking.id}`, status: `eq.${booking.status}` }, parsed as Record<string, unknown>);
+      if (!data.length) throw new Refused("This date just changed. Reload and try again.", 409);
+      if (cancelling && booking.status === "booked") await runWorker(["calendar_sync.py", "--remove", booking.id]);
       res.json(data);
     } catch (err: any) {
-      res.status(400).json({ error: err.message });
+      sendError(res, err);
     }
   });
 
@@ -244,35 +292,11 @@ export async function registerRoutes(
   app.patch("/api/settings", async (req, res) => {
     try {
       const parsed = upsertSettingSchema.parse(req.body);
-      // Upsert: try patch, if nothing updated do post
-      const url = new URL(`${SUPABASE_URL}/rest/v1/app_settings`);
-      url.searchParams.set("key", `eq.${parsed.key}`);
-      const patchRes = await fetch(url.toString(), {
-        method: "PATCH",
-        headers: {
-          apikey: SUPABASE_KEY!,
-          Authorization: `Bearer ${SUPABASE_KEY}`,
-          "Content-Type": "application/json",
-          Prefer: "return=representation",
-        },
-        body: JSON.stringify({
-          value: parsed.value,
-          updated_at: new Date().toISOString(),
-        }),
-      });
-      const patchData = await patchRes.json();
-      if (Array.isArray(patchData) && patchData.length === 0) {
-        // Key doesn't exist, insert
-        const insertData = await supabasePost("app_settings", {
-          key: parsed.key,
-          value: parsed.value,
-          updated_at: new Date().toISOString(),
-        });
-        return res.json(insertData);
-      }
-      res.json(patchData);
+      const row = { value: parsed.value, updated_at: new Date().toISOString() };
+      const updated = await supabasePatch("app_settings", { key: `eq.${parsed.key}` }, row);
+      res.json(updated.length ? updated : await supabasePost("app_settings", { key: parsed.key, ...row }));
     } catch (err: any) {
-      res.status(500).json({ error: err.message });
+      sendError(res, err);
     }
   });
 

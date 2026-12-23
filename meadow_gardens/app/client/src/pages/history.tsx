@@ -1,4 +1,8 @@
-import { useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery } from "@tanstack/react-query";
+import { apiRequest, queryClient } from "@/lib/queryClient";
+import { Button } from "@/components/ui/button";
+import { useToast } from "@/hooks/use-toast";
+import { bcToday, missedRelease } from "@shared/schedule";
 import { Card, CardContent } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Clock } from "lucide-react";
@@ -18,6 +22,52 @@ function StatusBadge({ status }: { status: BookingQueue["status"] }) {
       {status}
     </span>
   );
+}
+
+function HistoryActions({ item }: { item: BookingQueue }) {
+  const { toast } = useToast();
+  const done = (title: string) => () => {
+    queryClient.invalidateQueries({ queryKey: ["/api/queue"] });
+    queryClient.invalidateQueries({ queryKey: ["/api/history"] });
+    toast({ title });
+  };
+  const failed = (err: Error) => toast({ title: "Nothing changed", description: err.message, variant: "destructive" });
+  const cancel = useMutation({
+    mutationFn: () => apiRequest("PATCH", `/api/queue/${item.id}`, { status: "cancelled" }),
+    onSuccess: done("Marked cancelled and removed from your calendar"),
+    onError: failed,
+  });
+  const requeue = useMutation({
+    mutationFn: () => apiRequest("POST", "/api/queue", {
+      play_date: item.play_date,
+      time_window_start: item.time_window_start,
+      time_window_end: item.time_window_end,
+      player_count: item.player_count,
+      notes: item.notes,
+    }),
+    onSuccess: done("Date queued again"),
+    onError: failed,
+  });
+
+  if (item.status === "booked" && item.play_date >= bcToday()) {
+    return (
+      <Button size="sm" variant="outline" disabled={cancel.isPending} data-testid={`button-mark-cancelled-${item.id}`}
+        onClick={() => {
+          if (window.confirm("Only do this after cancelling on Chronogolf. This page can't cancel the tee time itself.")) cancel.mutate();
+        }}>
+        Mark cancelled
+      </Button>
+    );
+  }
+  if (item.status !== "booked" && !missedRelease(item.play_date)) {
+    return (
+      <Button size="sm" variant="outline" disabled={requeue.isPending} onClick={() => requeue.mutate()}
+        data-testid={`button-requeue-${item.id}`}>
+        Queue again
+      </Button>
+    );
+  }
+  return null;
 }
 
 export default function HistoryPage() {
@@ -56,7 +106,7 @@ export default function HistoryPage() {
           {history.map((item) => (
             <Card key={item.id} data-testid={`card-history-${item.id}`}>
               <CardContent className="p-4">
-                <div className="flex items-start justify-between">
+                <div className="flex items-start justify-between gap-3">
                   <div className="space-y-1">
                     <div className="flex items-center gap-2.5">
                       <span className="font-semibold text-sm">
@@ -83,6 +133,7 @@ export default function HistoryPage() {
                       </p>
                     )}
                   </div>
+                  <HistoryActions item={item} />
                 </div>
               </CardContent>
             </Card>

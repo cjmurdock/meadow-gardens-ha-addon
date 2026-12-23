@@ -10,9 +10,10 @@ import { Label } from "@/components/ui/label";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Link } from "wouter";
 import { PlusCircle, CalendarDays, Users, AlertTriangle, X, Pencil } from "lucide-react";
-import { format, parseISO, differenceInDays, isToday, isTomorrow, startOfMonth, endOfMonth } from "date-fns";
+import { format, parseISO, isToday, isTomorrow, startOfMonth, endOfMonth } from "date-fns";
 import { useToast } from "@/hooks/use-toast";
 import type { BookingQueue, SessionState } from "@shared/schema";
+import { missedRelease, releaseAt } from "@shared/schedule";
 
 function StatusBadge({ status }: { status: BookingQueue["status"] }) {
   const variants: Record<string, string> = {
@@ -32,33 +33,21 @@ function StatusBadge({ status }: { status: BookingQueue["status"] }) {
   );
 }
 
-function EligibilityCountdown({ playDate }: { playDate: string }) {
-  const date = parseISO(playDate);
-  const eligibleDate = new Date(date);
-  eligibleDate.setDate(eligibleDate.getDate() - 10);
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const daysUntilEligible = differenceInDays(eligibleDate, today);
-
-  if (daysUntilEligible <= 0) {
-    return (
-      <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">
-        Eligible now
-      </span>
-    );
+function ReleaseLabel({ playDate }: { playDate: string }) {
+  const release = releaseAt(playDate);
+  const muted = "text-xs text-muted-foreground";
+  if (missedRelease(playDate)) {
+    return new Date() < new Date(release.getTime() + 16 * 60_000)
+      ? <span className={muted}>Tonight's run is starting</span>
+      : <span className="text-xs font-medium text-red-500">Release passed, won't be tried</span>;
   }
-  if (daysUntilEligible === 1) {
-    return (
-      <span className="text-xs font-medium text-amber-600 dark:text-amber-400">
-        Eligible tomorrow
-      </span>
-    );
+  if (isToday(release)) {
+    return <span className="text-xs font-medium text-emerald-600 dark:text-emerald-400">Books tonight at 7 PM</span>;
   }
-  return (
-    <span className="text-xs text-muted-foreground">
-      Eligible in {daysUntilEligible} days
-    </span>
-  );
+  if (isTomorrow(release)) {
+    return <span className="text-xs font-medium text-amber-600 dark:text-amber-400">Books tomorrow at 7 PM</span>;
+  }
+  return <span className={muted}>Books {format(release, "EEE, MMM d")} at 7 PM</span>;
 }
 
 function formatPlayDate(dateStr: string): string {
@@ -137,7 +126,7 @@ export default function DashboardPage() {
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["/api/session"] });
-      toast({ title: "Session unpaused" });
+      toast({ title: "Booking resumed" });
     },
   });
 
@@ -180,7 +169,7 @@ export default function DashboardPage() {
         >
           <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
           <div className="flex-1 text-sm text-amber-800 dark:text-amber-300">
-            <span className="font-medium">Session paused</span>
+            <span className="font-medium">Booking paused</span>
             {session.pause_reason && (
               <span className="ml-1">— {session.pause_reason}</span>
             )}
@@ -192,7 +181,7 @@ export default function DashboardPage() {
             disabled={unpauseMutation.isPending}
             data-testid="button-unpause"
           >
-            Unpause
+            Resume
           </Button>
         </div>
       )}
@@ -312,7 +301,7 @@ export default function DashboardPage() {
                           {booking.player_count} player{booking.player_count > 1 ? "s" : ""}
                         </span>
                       </div>
-                      <EligibilityCountdown playDate={booking.play_date} />
+                      <ReleaseLabel playDate={booking.play_date} />
                       {booking.notes && (
                         <p className="text-xs text-muted-foreground italic">
                           {booking.notes}

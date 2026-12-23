@@ -1,73 +1,95 @@
 #!/usr/bin/env python3
-"""Pre-booking health check. Never freezes or reserves tee times.
+"""Session check. Never holds or reserves tee times.
 
 1. Loads the Chronogolf dashboard with the saved session.
-2. Makes one read-only tee-time listing request (the same endpoint the
-   booking worker uses at 7 PM) for an already-released date, so an API
-   block (401/403/429 or a Cloudflare challenge) shows up before booking.
+2. Lists tee times for tomorrow and for tonight's target date (read-only, the
+   same request the booking worker makes at 7 PM), so an API block or a changed
+   release time shows up before booking.
+
+With --notify it also saves the result and alerts Cameron when something needs him.
 """
 import asyncio
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from book_api import (BC_TIMEZONE, COURSE_ID, JS_GET_TEETIMES, MEMBER_GUEST_ID,
-                      MEMBER_TYPE_ID, pause_for_session, send_ntfy, supabase_patch)
+import db
+from book_api import (RELEASE_TIME, list_teetimes, now_bc, open_slots, pause_for_session,
+                      save_health, send_ntfy)
 from session import SessionRequired, open_dashboard
 
-ADVANCE_DAYS = 10
+
+async def probe(page, date_str, players, label):
+    """Print what the listing says; returns the opening time if the date is not open yet."""
+    r = await list_teetimes(page, date_str, players)
+    if r.get("ok"):
+        times = sorted(t.get("start_time", "") for t in r["teetimes"])
+        n = len(open_slots(r["teetimes"], "00:00", "23:59"))
+        text = f"{len(times)} tee times ({times[0]}–{times[-1]}), {n} open for {players}"
+    elif r.get("notOpen"):
+        text = f"not open yet, opens at {r['opens']}"
+    elif r.get("empty"):
+        text = "no tee times listed"
+    else:
+        text = f"failed: {r.get('error')}"
+    print(f"[CHECK] {label} {date_str}: {text}")
+    return r.get("opens")
 
 
-async def probe_listing(page, date_str, label=""):
-    result = await page.evaluate(JS_GET_TEETIMES, {
-        "date": date_str, "courseId": COURSE_ID, "memberTypeId": MEMBER_TYPE_ID,
-        "guestTypeId": MEMBER_GUEST_ID, "maxRetries": 1, "retryMs": 0,
-    })
-    if result.get("accessBlocked"):
-        raise SessionRequired("Chronogolf tee-time listing was blocked (401/403/429 or verification); "
-                              "the dashboard loaded but the booking API refused this session")
-    if not result.get("ok"):
-        print(f"[CHECK] Tee-time listing for {date_str}{label}: no tee times returned (see [PAGE] line for the HTTP status). Nothing was booked.")
-        return
-    slots = result.get("teetimes") or []
-    times = sorted(t.get("start_time", "") for t in slots if isinstance(t, dict))
-    span = f"{times[0]}–{times[-1]}" if times else "none"
-    print(f"[CHECK] Tee-time listing for {date_str}{label}: HTTP OK, {len(slots)} slots ({span}). Nothing was booked.")
-
-
-async def main(notify, probe_date):
+async def check():
     from playwright.async_api import async_playwright
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(headless=True)
+        try:
+            context = await browser.new_context(timezone_id="Etc/GMT+7", locale="en-CA")
+            page = await open_dashboard(context)
+            print("[CHECK] Dashboard reached")
+            tomorrow = (now_bc() + timedelta(days=1)).strftime("%Y-%m-%d")
+            for players in (2, 4):
+                await probe(page, tomorrow, players, "Tomorrow")
+            target = (now_bc() + timedelta(days=10)).strftime("%Y-%m-%d")
+            return await probe(page, target, 2, "Tonight's target")
+        finally:
+            await browser.close()
+
+
+def warn_if_paused():
+    """A pause outlasts the problem that caused it; do not let it cost a queued date."""
     try:
-        async with async_playwright() as p:
-            browser = await p.chromium.launch(headless=True)
-            try:
-                context = await browser.new_context(timezone_id="Etc/GMT+7", locale="en-CA")
-                page = await open_dashboard(context)
-                print("[CHECK] Dashboard reached.")
-                await probe_listing(page, probe_date)
-                # Tonight's target date: normally empty until the 7 PM release.
-                target = (datetime.now(BC_TIMEZONE) + timedelta(days=ADVANCE_DAYS)).strftime("%Y-%m-%d")
-                await probe_listing(page, target, " (tonight's target, normally empty before 7 PM)")
-            finally:
-                await browser.close()
-        if notify:
-            now = datetime.now(timezone.utc).isoformat()
-            supabase_patch("session_state", {"id": "eq.1"}, {
-                "is_healthy": True, "last_login": now, "updated_at": now,
-            })
-        return 0
+        if not db.get_session().get("is_paused"):
+            return
+        today = now_bc()
+        soon = db.pending_between(f"{today + timedelta(days=10):%Y-%m-%d}", f"{today + timedelta(days=12):%Y-%m-%d}")
+        if soon:
+            send_ntfy(f"The Chronogolf session works, but booking is still paused and {soon[0]['play_date']} is coming "
+                      "up. Open Tee Times and press Resume.", title="Booking is still paused",
+                      priority="urgent", tags="warning")
+    except Exception as exc:
+        print(f"[WARN] Could not check for a pause: {type(exc).__name__}")
+
+
+async def main(notify):
+    try:
+        opens = await check()
     except SessionRequired as exc:
         print(f"[CHECK] {exc}")
         if notify:
             pause_for_session(str(exc))
             send_ntfy(str(exc), title="Booking paused: manual sign-in required", priority="urgent", tags="warning,key")
+        return 1
     except Exception as exc:
-        print(f"[CHECK] Browser/network/database error: {type(exc).__name__}: {exc}")
+        print(f"[CHECK] Browser or network error: {type(exc).__name__}: {exc}")
         if notify:
-            send_ntfy("Login check could not complete. See private worker logs.", title="Booking login check failed", tags="warning")
-    return 1
+            send_ntfy("The session check could not finish. The add-on log has the details.",
+                      title="Session check failed", tags="warning")
+        return 1
+    if notify:
+        save_health(is_healthy=True, last_login=db.now_iso())
+        warn_if_paused()
+        if opens and opens != RELEASE_TIME:
+            send_ntfy(f"Chronogolf says tonight's date opens at {opens}, not 7 PM. The booking worker looks from "
+                      "7:00 to 7:08 PM.", title="Release time changed", tags="warning")
+    return 0
 
 
 if __name__ == "__main__":
-    tomorrow = (datetime.now(BC_TIMEZONE) + timedelta(days=1)).strftime("%Y-%m-%d")
-    dates = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--date=")]
-    sys.exit(asyncio.run(main("--notify" in sys.argv, dates[0] if dates else tomorrow)))
+    sys.exit(asyncio.run(main("--notify" in sys.argv)))
